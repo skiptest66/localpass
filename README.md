@@ -130,6 +130,11 @@ after an RPM update it is also at `/usr/lib/localpass/firefox/localpass-firefox.
 To update the extension in Chrome or a Chromium browser, click **Reload** on LocalPass in `chrome://extensions`
 after the RPM update: it was loaded from `/usr/lib/localpass/extension`, which the update has just replaced.
 
+**Arch-based Linux (Arch, CachyOS, ...).** Build and install the package with `cd packaging/arch && makepkg -si`
+(bun must be on PATH). To update, run the same with a newer `pkgver`; the per-user files stay in the same
+places as on Fedora. `sudo pacman -R localpass` removes only the program files, so turn off Settings → Browser
+extension and start at login first, as on Fedora. KDE Plasma shows the tray icon without extras.
+
 **Android.** Copy the APK to the phone and open it; Android asks once to allow installing from that app.
 To update, install the new APK over the old one. This works because every release is signed with the same
 key and has a higher version code (the version code comes from the version number: 0.2.0 is 2000), and your
