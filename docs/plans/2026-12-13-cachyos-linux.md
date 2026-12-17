@@ -101,3 +101,11 @@ LocalPass only knew regular Brave (`BraveSoftware/Brave-Browser`), so it would n
 - `BROWSER=brave-origin` in `extension/e2e/harness.ts`; CLAUDE.md's list of Linux `BROWSER=` values.
 Checks: headless `e2e/run.ts` and `e2e/passkeys.ts` against Brave Origin; the assisted run (`e2e/assisted.ts`) with
 the dev app replaces the Firefox assisted run as the main GUI check.
+
+### 2026-12-17: Arch package in the release workflow
+At the user's request, a tag push also builds the Arch package. New `arch` job in `.github/workflows/release.yml`
+(`archlinux:base-devel`, generic x86-64, waits for the `firefox` job and adds the signed XPI when there is one; `publish`
+checksums and attests it). To make that possible the PKGBUILD now builds the committed HEAD of the repository it lives in
+(`git+file://`), the Firefox add-on is optional (`packaging/arch/localpass-firefox.xpi` beside the PKGBUILD), and
+`scripts/release.ts` bumps its `pkgver` (and resets `pkgrel`). Checked: the job's steps in a local `archlinux:base-devel`
+container (pass, ~21 min), `release.ts --check`, `makepkg --printsrcinfo`, actionlint. Not yet run on GitHub.

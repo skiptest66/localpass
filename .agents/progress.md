@@ -49,3 +49,12 @@ User's manual checks (needs a person):
 Running: nothing. The dev app (profile dev) created a vault at 15:31 UTC, started sync on port 47821, then exited cleanly
 (probably the user's Quit). Ask the user how the window and tray looked. Restart it with `cd app && LOCALPASS_PROFILE=dev bun run tauri dev`.
 Verify: scripts/verify
+
+## 2026-12-17
+- Branch `cachyos-brave-origin` (not pushed): Brave Origin, e2e harness, PKGBUILD, verify script, notes; then the release
+  workflow's `arch` job (see the plan's "Changes" 2026-12-17). The PKGBUILD now builds this repo's committed HEAD; the XPI is optional.
+- Local package from 0a701f2: /tmp/claude-1000/s/358905814259/scratchpad/pkg-local/localpass-0.4.0-2-x86_64.pkg.tar.zst
+  (ldd clean, contains Brave-Origin, signed XPI d101abb5...). User installs it with `sudo pacman -U`.
+- Not yet run on GitHub: the `arch` job (setup-bun, checkout, download-artifact inside the Arch container). The first tag push will tell.
+- Local makepkg keeps a bare mirror in packaging/arch/localpass/ (git-ignored); delete it after switching branches.
+Open: push the branch / open a PR / release v0.4.1 (user decides).

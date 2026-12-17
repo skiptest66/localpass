@@ -1,5 +1,7 @@
-# Builds LocalPass from the release tag. bun is not an Arch package: install it from https://bun.sh
-# and have it on PATH (e.g. ~/.bun/bin) before running makepkg.
+# Builds LocalPass from the repository this file is in, at its committed HEAD: makepkg clones it, so
+# uncommitted changes are not packaged. bun is not an Arch package: install it from https://bun.sh and
+# have it on PATH (e.g. ~/.bun/bin) before running makepkg. To include the signed Firefox add-on, put it
+# beside this file as localpass-firefox.xpi (the release workflow does that when it has one).
 pkgname=localpass
 pkgver=0.4.0
 pkgrel=1
@@ -11,10 +13,8 @@ depends=(webkit2gtk-4.1 gtk3 libappindicator-gtk3 librsvg)
 makedepends=(cargo clang pkgconf git)
 # makepkg's -flto C objects (ring, SQLite) do not link into the Rust binary.
 options=(!lto)
-source=("git+$url.git#tag=v$pkgver"
-        "$url/releases/download/v$pkgver/localpass-firefox-$pkgver.xpi")
-sha256sums=('SKIP'
-            'd101abb5ec064a5283c570df8a0b0dbec07cbc90573a193c570ede301514f599')
+source=("localpass::git+file://$(realpath "$startdir/../..")")
+sha256sums=('SKIP')
 
 build() {
   command -v bun >/dev/null || { echo 'bun is not on PATH (see https://bun.sh)' >&2; return 1; }
@@ -33,7 +33,9 @@ package() {
   install -Dm755 "$srcdir/target/release/localpass" "$pkgdir/usr/bin/localpass"
   install -d "$pkgdir/usr/lib/localpass/extension"
   cp -r --no-preserve=ownership extension/dist/. "$pkgdir/usr/lib/localpass/extension/"
-  install -Dm644 "$srcdir/localpass-firefox-$pkgver.xpi" "$pkgdir/usr/lib/localpass/firefox/localpass-firefox.xpi"
+  if [[ -f "$startdir/localpass-firefox.xpi" ]]; then
+    install -Dm644 "$startdir/localpass-firefox.xpi" "$pkgdir/usr/lib/localpass/firefox/localpass-firefox.xpi"
+  fi
   sed -e 's/{{#if comment}}//; s/{{\/if}}//; s/{{comment}}/Fully local password manager with LAN sync/' \
       -e 's/{{exec}}/localpass/; s/{{icon}}/localpass/; s/{{categories}}/Utility;/' \
       app/src-tauri/linux/localpass.desktop > localpass.desktop

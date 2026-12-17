@@ -36,6 +36,13 @@ dist-firefox/
 dist-e2e/
 dist-firefox-e2e/
 
+# makepkg's work folders and output (packaging/arch)
+/packaging/arch/localpass/
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/*.pkg.tar.*
+/packaging/arch/localpass-firefox.xpi
+
 # Isolated phase 9 verification artifacts
 /audit/target-phase9/
 /scripts/__pycache__/
