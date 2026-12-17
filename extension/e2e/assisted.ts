@@ -1,4 +1,4 @@
-// ASSISTED Chrome check against the REAL desktop app (Linux; also BROWSER=chromium|brave|vivaldi|edge). A person has to be at
+// ASSISTED Chrome check against the REAL desktop app (Linux; also BROWSER=chromium|brave|brave-origin|vivaldi|edge). A person has to be at
 // the screen.
 //
 //   terminal 1: cd app && LOCALPASS_PROFILE=audit bun run tauri dev     (any throwaway profile; its vault must be unlockable by

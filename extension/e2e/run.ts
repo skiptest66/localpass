@@ -232,7 +232,8 @@ try {
   // 8.3c part 2: the normal toolbar popup.
   {
     const shortcut = await popup.evaluate(() => chrome.commands.getAll().then((all) => all.find((c) => c.name === "_execute_action")?.shortcut ?? "none"));
-    check("the browser assigns the shortcut Alt+Shift+L", shortcut === "Alt+Shift+L", shortcut);
+    // Brave Origin spells the same binding "Shift+Alt+L".
+    check("the browser assigns the shortcut Alt+Shift+L", shortcut === "Alt+Shift+L" || shortcut === "Shift+Alt+L", shortcut);
     const popupUrl = `chrome-extension://${EXTENSION_ID}/popup.html`;
     // The popup page in a tab is not a toolbar popup: the background never tells it that the user opened it, so it
     // focuses no Fill and holds for a moment; an error shows in the row, as text, never as an alert.

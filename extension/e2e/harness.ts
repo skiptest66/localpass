@@ -5,7 +5,8 @@
 // and restored afterwards. Linux: Chrome and the Chromium browsers read
 // `<user data dir>/NativeMessagingHosts/<host>.json` (chrome/common/chrome_paths.cc,
 // DIR_USER_NATIVE_MESSAGING = DIR_USER_DATA + "NativeMessagingHosts"; `--user-data-dir` sets
-// DIR_USER_DATA), so the manifest goes into the throwaway profile, and the browser and the dev host
+// DIR_USER_DATA), so the manifest goes into the throwaway profile (and, for Brave Origin, which reads only
+// `$XDG_CONFIG_HOME/<config>/NativeMessagingHosts`, into the throwaway HOME's config folder), and the browser and the dev host
 // get a throwaway HOME, XDG folders and runtime folder (the broker's socket). Nothing is written to
 // ~/.config/<browser>, and `--password-store=basic` keeps Chrome away from the login keyring.
 
@@ -39,6 +40,7 @@ const linuxBrowsers: Record<string, { exes: string[]; config: string }> = {
   chromium: { exes: ["/usr/bin/chromium-browser", "/usr/bin/chromium"], config: "chromium" },
   edge: { exes: ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"], config: "microsoft-edge" },
   brave: { exes: ["/usr/bin/brave-browser", "/usr/bin/brave"], config: "BraveSoftware/Brave-Browser" },
+  "brave-origin": { exes: ["/usr/bin/brave-origin"], config: "BraveSoftware/Brave-Origin" },
   vivaldi: { exes: ["/usr/bin/vivaldi", "/usr/bin/vivaldi-stable"], config: "vivaldi" },
 };
 
@@ -48,7 +50,7 @@ export const browserPaths = { chrome: windowsBrowsers.chrome.exe, edge: windowsB
 const windowsBrowser = windows ? windowsBrowsers[browserKind as keyof typeof windowsBrowsers] : undefined;
 const linuxBrowser = windows ? undefined : linuxBrowsers[browserKind];
 if (windows ? !windowsBrowser : !linuxBrowser) throw new Error(`unknown BROWSER ${browserKind}`);
-/** The browser program the tests use (BROWSER=chrome|edge on Windows; chrome|chromium|edge|brave|vivaldi on Linux). */
+/** The browser program the tests use (BROWSER=chrome|edge on Windows; chrome|chromium|edge|brave|brave-origin|vivaldi on Linux). */
 export const browserExe = windowsBrowser?.exe ?? linuxBrowser!.exes.find((p) => existsSync(p)) ?? linuxBrowser!.exes[0]!;
 
 /** Linux: the real config folder's native-messaging entries (names and times), to prove the run left them alone. */
@@ -121,9 +123,11 @@ export class BrowserSetup {
   registerHelper() {
     const manifest = JSON.stringify({ name: HOST_NAME, description: "LocalPass e2e", path: this.assisted?.appExe ?? helperExe, type: "stdio", allowed_origins: [`chrome-extension://${EXTENSION_ID}/`] });
     if (!windows) {
-      const dir = join(this.userDataDir, "NativeMessagingHosts");
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, `${HOST_NAME}.json`), manifest);
+      // Chrome reads the profile's folder; Brave Origin only its default config folder (here the throwaway HOME's).
+      for (const dir of [join(this.userDataDir, "NativeMessagingHosts"), join(this.home, ".config", linuxBrowser!.config, "NativeMessagingHosts")]) {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, `${HOST_NAME}.json`), manifest);
+      }
       return;
     }
     const query = this.reg("query", windowsBrowser!.registry, "/ve");
@@ -152,7 +156,9 @@ export class BrowserSetup {
       userDataDir: this.userDataDir,
       // Recent Chrome ignores --load-extension; puppeteer installs unpacked extensions over CDP.
       enableExtensions: [extensionDir],
-      args: ["--no-first-run", "--no-default-browser-check", ...(windows ? [] : ["--password-store=basic"])],
+      // Brave Origin otherwise opens its startup dialog (chrome://brave-origin-startup/) instead of a browser window, and the
+      // extension then has no window at all ("No current window").
+      args: ["--no-first-run", "--no-default-browser-check", ...(windows ? [] : ["--password-store=basic"]), ...(browserKind === "brave-origin" ? ["--skip-origin-startup-dialog"] : [])],
       env: this.browserEnv(),
     });
   }
