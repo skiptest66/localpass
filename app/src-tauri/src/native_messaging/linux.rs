@@ -43,7 +43,7 @@ pub struct Browser {
 
 /// Every browser we register with. Firefox first: its file is always written (as before), the
 /// others only when the browser's own config folder exists.
-pub static BROWSERS: [Browser; 6] = [
+pub static BROWSERS: [Browser; 7] = [
     Browser {
         name: "Firefox",
         family: Family::Firefox,
@@ -63,6 +63,11 @@ pub static BROWSERS: [Browser; 6] = [
         name: "Brave",
         family: Family::Chromium,
         config_folder: "BraveSoftware/Brave-Browser",
+    },
+    Browser {
+        name: "Brave Origin",
+        family: Family::Chromium,
+        config_folder: "BraveSoftware/Brave-Origin",
     },
     Browser {
         name: "Microsoft Edge",
@@ -432,6 +437,7 @@ mod tests {
             "google-chrome",
             "chromium",
             "BraveSoftware/Brave-Browser",
+            "BraveSoftware/Brave-Origin",
             "microsoft-edge",
             "vivaldi",
         ] {
