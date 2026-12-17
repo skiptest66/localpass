@@ -53,7 +53,7 @@ bun run build            # extension/dist (also built by `bun run build:all` in 
 bun run build --firefox  # extension/dist-firefox (manifest derived in manifest-firefox.ts; gecko id read from lp-broker's FIREFOX_EXTENSION_ID); lint: bunx web-ext@8 lint -s dist-firefox
 bun run test             # all extension tests, isolated per file so browser mocks and timers cannot leak between files
 bunx tsc --noEmit
-# Real browser end to end with the installed Chrome (BROWSER=edge for Edge; on Linux also chromium|brave|vivaldi). run.ts and passkeys.ts run on Windows and on Linux (headless, throwaway HOME/profile/runtime dir, LP_CHROME_HEADED=1 shows the window); app.ts, host.ts and windows-*.ts are Windows only:
+# Real browser end to end with the installed Chrome (BROWSER=edge for Edge; on Linux also chromium|brave|brave-origin|vivaldi). run.ts and passkeys.ts run on Windows and on Linux (headless, throwaway HOME/profile/runtime dir, LP_CHROME_HEADED=1 shows the window); app.ts, host.ts and windows-*.ts are Windows only:
 cargo build -p lp-broker --examples && cd extension && bun run build --e2e && bun run e2e/run.ts
 bun run e2e/app.ts       # the real debug app (own profile + WebView2 folder) with Settings, pairing approval, fill and a passkey; saves and restores the real Chrome/Edge native-messaging keys (`e2e/regkeys.ts`) and removes them for the run; needs `cargo build -p localpass --features custom-protocol`
 bun run e2e/app-recovery.ts  # Windows: the recovery screens in the real debug app against `lp` as the other device (replace a vault, archive delete, survivor join with review); needs `cargo build -p localpass --features custom-protocol` and `cargo build -p lp-cli`, no browser
@@ -65,7 +65,7 @@ bun run e2e/windows-passkeys.ts  # Settings > Windows passkeys against a THROWAW
 # Real Firefox (Linux, headless, WebDriver BiDi, throwaway HOME/profile/runtime dir; needs `cargo build -p lp-broker --examples`):
 bun run build --firefox --e2e && bun run e2e/firefox/run.ts   # pairing through the real helper, fill, save, the decision window's guards, passkeys vs SimpleWebAuthn (SLOW=1 adds a 75 s wait); Firefox 159+ needs MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1, which the harness sets
 bun run e2e/firefox/assisted.ts [profile] [app binary]        # ASSISTED: the REAL app (LOCALPASS_PROFILE=dev2 bun run tauri dev) and a visible Firefox; pairing, "Confirm it is you" and the panel's Unlock round trip with the window hidden/open behind; prints prompts.log lines, times and a summary for the handoff
-bun run build --e2e && bun run e2e/assisted.ts [profile] [app binary]   # ASSISTED, the same steps in a visible Chrome (BROWSER=chromium|brave|vivaldi|edge; puppeteer, throwaway profile, the app binary as helper)
+bun run build --e2e && bun run e2e/assisted.ts [profile] [app binary]   # ASSISTED, the same steps in a visible Chrome (BROWSER=chromium|brave|brave-origin|vivaldi|edge; puppeteer, throwaway profile, the app binary as helper)
 # Passkeys checked by an independent relying party (SimpleWebAuthn):
 cargo run -q -p lp-engine --example passkey_fixture > tools/passkey-verify/fixture.json && cd tools/passkey-verify && bun install && bun run verify.ts fixture.json
 ```
@@ -143,3 +143,5 @@ Design points that span several files:
 - Linker: on Linux rustc already links with rust-lld (check with `readelf -p .comment target/debug/localpass`); mold and thin LTO were measured in Phase 7.1 and gave too little, so neither is configured (numbers in `docs/handoff-phase7.md`). Windows links with `rust-lld.exe` (`.cargo/config.toml`, checked on Windows in Phase 7.1); drop that block if a Windows link ever fails with a `link.exe`-only flag.
 - Scenario tests bind `127.0.0.1` with mDNS off, so they need no network access.
 - Use `encoding="utf-8"` when editing files from Python on Windows.
+
+@AGENTS.md
