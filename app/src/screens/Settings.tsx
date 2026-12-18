@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Copy, Download, FileUp, Fingerprint, KeyRound, LogOut, Upload } from "lucide-react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, errorText, type AppInfo, type FileSelection, type ImportReport, type Settings as AppSettings } from "../lib/api";
-import { Button, Card, ErrorText, Modal, PasswordInput, Select, TextInput, Toggle } from "../components/ui";
+import { api, errorText, type AppInfo, type FileSelection, type ImportReport, type Settings as AppSettings, type UnlockPolicy } from "../lib/api";
+import { Button, Card, ConfirmPasswordModal, ErrorText, Modal, PasswordInput, Select, TextInput, Toggle } from "../components/ui";
 import { StrengthMeter } from "../components/StrengthMeter";
 import { useToast } from "../components/Toaster";
 import { AndroidSetup } from "./AndroidSetup";
@@ -31,6 +31,14 @@ export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info
   const [importState, setImportState] = useState<FileSelection | null>(null);
   const [pickingImport, setPickingImport] = useState(false);
   const [backupOpen, setBackupOpen] = useState(false);
+  // A sensitive action waiting for the master password (issue #6): its name and what it does.
+  // `token` is a picked file the action writes; it is handed back when the dialog closes.
+  const [confirm, setConfirm] = useState<{ action: string; run: (password: string) => Promise<void>; token?: string } | null>(null);
+  const closeConfirm = () => {
+    // After a successful export the token is used up and this does nothing.
+    if (confirm?.token) void api.discardFileSelection(confirm.token).catch(() => {});
+    setConfirm(null);
+  };
   const desktop = info.platform !== "android";
 
   useEffect(() => setS(info.settings), [info.settings]);
@@ -51,14 +59,54 @@ export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info
     }
   };
 
-  const toggleQuick = async (on: boolean) => {
+  // When quick unlock may stand in for the master password (issue #4). Null until read.
+  const [policy, setPolicy] = useState<UnlockPolicy | null>(null);
+  useEffect(() => {
+    api.unlockPolicy().then(setPolicy).catch(() => {});
+  }, []);
+  const changePolicy = async (patch: Partial<UnlockPolicy>, action: string) => {
+    if (!policy) return;
+    const next = { ...policy, ...patch };
+    const weakens = (policy.requireAfterOsLock && !next.requireAfterOsLock) || (policy.memoryOnly && !next.memoryOnly);
+    if (weakens) {
+      // Turning a protection off needs the master password.
+      setConfirm({
+        action,
+        run: async (password) => {
+          await api.setUnlockPolicy(next, password);
+          setPolicy(next);
+          onInfoChange();
+        },
+      });
+      return;
+    }
     try {
-      if (on) await api.quickUnlockEnable();
-      else await api.quickUnlockDisable();
-      toast(on ? "Quick unlock is on" : "Quick unlock is off");
+      await api.setUnlockPolicy(next);
+      setPolicy(next);
       onInfoChange();
     } catch (e) {
-      if (errorText(e) !== "cancelled") toast(errorText(e), "error");
+      toast(errorText(e), "error");
+    }
+  };
+
+  const toggleQuick = async (on: boolean) => {
+    if (on) {
+      setConfirm({
+        action: "Turn on quick unlock",
+        run: async (password) => {
+          await api.quickUnlockEnable(password);
+          toast("Quick unlock is on");
+          onInfoChange();
+        },
+      });
+      return;
+    }
+    try {
+      await api.quickUnlockDisable();
+      toast("Quick unlock is off");
+      onInfoChange();
+    } catch (e) {
+      toast(errorText(e), "error");
     }
   };
 
@@ -83,12 +131,20 @@ export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info
     try {
       const selection = await api.selectFile("jsonExport");
       if (!selection) return;
-      const leftOut = await api.exportJson(selection.token);
-      toast(
-        leftOut > 0
-          ? `Exported. ${leftOut} passkey${leftOut === 1 ? " is" : "s are"} not in this file (a passkey's private key stays in LocalPass and in the encrypted backup). Delete the file when you're done with it.`
-          : "Exported. Delete the file when you're done with it.",
-      );
+      // The file is picked first; the master password is checked before it is written, and a
+      // wrong one keeps the picked file for a retry.
+      setConfirm({
+        action: "Export the vault",
+        token: selection.token,
+        run: async (password) => {
+          const leftOut = await api.exportJson(selection.token, password);
+          toast(
+            leftOut > 0
+              ? `Exported. ${leftOut} passkey${leftOut === 1 ? " is" : "s are"} not in this file (a passkey's private key stays in LocalPass and in the encrypted backup). Delete the file when you're done with it.`
+              : "Exported. Delete the file when you're done with it.",
+          );
+        },
+      });
     } catch (e) {
       toast(errorText(e), "error");
     }
@@ -146,6 +202,26 @@ export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info
               checked={info.quickUnlock.enabled}
               onChange={toggleQuick}
             />
+            {policy && (
+              <>
+                <Toggle
+                  label={desktop ? "Require master password after OS lock" : "Require master password after screen lock"}
+                  description={
+                    desktop
+                      ? "Locking the computer or putting it to sleep makes the next unlock need the master password. It is always needed after a restart."
+                      : "Turning the screen off makes the next unlock need the master password. It is always needed after a restart."
+                  }
+                  checked={policy.requireAfterOsLock}
+                  onChange={(v) => changePolicy({ requireAfterOsLock: v }, "Stop requiring the master password after a lock")}
+                />
+                <Toggle
+                  label="Quick unlock only after a password unlock in this app run"
+                  description="Every start of LocalPass needs the master password once."
+                  checked={policy.memoryOnly}
+                  onChange={(v) => changePolicy({ memoryOnly: v }, "Allow quick unlock without a password unlock in this app run")}
+                />
+              </>
+            )}
           </div>
         )}
         <div className="flex items-center justify-between px-4 py-3">
@@ -274,14 +350,19 @@ export function Settings({ info, onInfoChange, onOpenDuplicates, focus }: { info
         )}
       </p>
 
-      <ChangePasswordModal open={pwOpen} onClose={() => setPwOpen(false)} />
+      <ChangePasswordModal
+        open={pwOpen}
+        onClose={() => setPwOpen(false)}
+        onOpenRecovery={() => document.getElementById("vault-recovery")?.scrollIntoView({ block: "start" })}
+      />
       {importState && <ImportModal initial={importState} onClose={() => setImportState(null)} />}
       <BackupModal open={backupOpen} onClose={() => setBackupOpen(false)} />
+      <ConfirmPasswordModal action={confirm?.action ?? null} onConfirm={(password) => confirm?.run(password) ?? Promise.resolve()} onClose={closeConfirm} />
     </div>
   );
 }
 
-function ChangePasswordModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+function ChangePasswordModal({ open, onClose, onOpenRecovery }: { open: boolean; onClose: () => void; onOpenRecovery: () => void }) {
   const toast = useToast();
   const [oldPw, setOld] = useState("");
   const [next, setNext] = useState("");
@@ -326,7 +407,20 @@ function ChangePasswordModal({ open, onClose }: { open: boolean; onClose: () => 
           <StrengthMeter password={next} onScore={setScore} />
         </div>
         <PasswordInput label="Repeat new master password" value={confirm} onChange={(e) => setConfirm(e.target.value)} error={confirm && confirm !== next ? "Passwords don't match" : null} />
-        <p className="text-xs text-slate-500">This changes the password on this device only. Your other devices keep their own.</p>
+        <p className="text-xs text-slate-500">Changes the password that unlocks the vault on this device. The vault's keys stay the same, and other devices keep their own passwords.</p>
+        <p className="text-xs text-slate-500">
+          Think a device or the vault keys were compromised?{" "}
+          <button
+            type="button"
+            className="text-indigo-600 underline hover:text-indigo-500 dark:text-indigo-400"
+            onClick={() => {
+              close();
+              onOpenRecovery();
+            }}
+          >
+            Replace the vault…
+          </button>
+        </p>
         <ErrorText>{error}</ErrorText>
       </div>
     </Modal>
@@ -488,21 +582,33 @@ function ImportModal({ initial, onClose }: { initial: FileSelection; onClose: ()
 
 function BackupModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const toast = useToast();
+  const [vaultPassword, setVaultPassword] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const close = () => (setPassword(""), setConfirm(""), setError(null), onClose());
+  // The picked file is kept after a failed attempt (a wrong master password) for the retry.
+  const picked = useRef<string | null>(null);
+  const dropPicked = () => {
+    if (picked.current) void api.discardFileSelection(picked.current).catch(() => {});
+    picked.current = null;
+  };
+  const close = () => (setVaultPassword(""), setPassword(""), setConfirm(""), setError(null), dropPicked(), onClose());
   const submit = async () => {
     setBusy(true);
     setError(null);
     try {
-      const selection = await api.selectFile("backupExport");
-      if (!selection) return;
-      await api.exportBackup(selection.token, password);
+      if (!picked.current) {
+        const selection = await api.selectFile("backupExport");
+        if (!selection) return;
+        picked.current = selection.token;
+      }
+      await api.exportBackup(picked.current, vaultPassword, password);
       toast("Backup saved");
       close();
     } catch (e) {
+      // Only a wrong master password is refused before the picked file is used up.
+      if (errorText(e) !== "wrong master password") dropPicked();
       setError(errorText(e));
     } finally {
       setBusy(false);
@@ -519,7 +625,7 @@ function BackupModal({ open, onClose }: { open: boolean; onClose: () => void }) 
           <Button variant="ghost" disabled={busy} onClick={close}>
             Cancel
           </Button>
-          <Button variant="primary" busy={busy} disabled={password.length < 8 || password !== confirm} onClick={submit}>
+          <Button variant="primary" busy={busy} disabled={!vaultPassword || password.length < 8 || password !== confirm} onClick={submit}>
             Save backup…
           </Button>
         </>
@@ -529,7 +635,8 @@ function BackupModal({ open, onClose }: { open: boolean; onClose: () => void }) 
         <p className="text-sm text-slate-600 dark:text-slate-400">
           The backup is encrypted with the password you choose here. Restore it from Settings → Import on any device.
         </p>
-        <PasswordInput label="Backup password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus />
+        <PasswordInput label="Master password (this vault)" hint="Confirms that it is you before the vault leaves LocalPass." value={vaultPassword} onChange={(e) => setVaultPassword(e.target.value)} autoFocus />
+        <PasswordInput label="Backup password" value={password} onChange={(e) => setPassword(e.target.value)} />
         <PasswordInput label="Repeat backup password" value={confirm} onChange={(e) => setConfirm(e.target.value)} error={confirm && confirm !== password ? "Passwords don't match" : null} />
         <ErrorText>{error}</ErrorText>
       </div>

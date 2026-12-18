@@ -827,8 +827,21 @@ impl Engine {
         new_ctx: Arc<VaultCtx>,
         session: Unlocked,
     ) {
+        // The unlock policy (`unlock_policy.rs`) is this device's, not the vault's: the new
+        // generation keeps its settings and any pending password requirement. A failure only
+        // leaves the new store without it, which asks for the master password (the safe side).
+        if let Ok(Some(policy)) = old.replica.store().meta_get(meta::UNLOCK_POLICY)
+            && let Err(e) = new_ctx
+                .replica
+                .store()
+                .meta_set(meta::UNLOCK_POLICY, &policy)
+        {
+            warn!(error = %e, "could not carry the unlock policy to the new vault");
+        }
         *self.inner.store.write().expect("store") = new_ctx.replica.store_handle();
         *self.inner.vault.write().expect("vault") = Some(new_ctx);
+        // As at start: a lock nobody watched for is assumed (`unlock_policy.rs`).
+        self.assume_unseen_os_lock();
         let old_session = guard.replace(session);
         self.session_changed();
         old.phase.store(PHASE_RETIRED, Ordering::SeqCst);

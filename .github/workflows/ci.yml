@@ -80,12 +80,9 @@ jobs:
         working-directory: extension
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # Both the helper tests and Firefox e2e start these runnable examples.
+      # The helper tests start these runnable examples.
       - run: cargo build -p lp-broker --examples
       - run: cargo test --workspace --exclude lp-winauth --no-fail-fast
-      # The Firefox add-on in a real headless Firefox (the runner image has one), through the real native-messaging helper.
-      - run: firefox --version && bun run build --firefox --e2e && bun run e2e/firefox/run.ts
-        working-directory: extension
 
   web:
     name: Web app and extension (types, tests)

@@ -9,8 +9,8 @@ use std::time::Duration;
 use lp_core::crypto::{KdfParams, sha256};
 use lp_core::passkey::{self, FLAG_BE, FLAG_BS, FLAG_UP, FLAG_UV, b64u, parse_authenticator_data};
 use lp_engine::{
-    Engine, EngineConfig, EngineError, FieldPatch, FileSecretStore, ItemInput, ItemPatch,
-    ItemQuery, PasskeyAssertRequest, PasskeyCreateRequest, SavePlan, SaveStatus,
+    Engine, EngineConfig, EngineError, FieldPatch, FileSecretStore, GrantPurpose, ItemInput,
+    ItemPatch, ItemQuery, PasskeyAssertRequest, PasskeyCreateRequest, SavePlan, SaveStatus,
 };
 use lp_sync::service::SyncConfig;
 
@@ -59,10 +59,15 @@ fn create_request(origin: &str, rp_id: &str, user: &str, handle: &[u8]) -> Passk
     }
 }
 
-/// A passkey's private key as the encrypted backup carries it: its snapshot (the interface cannot
-/// copy it and the plain export leaves passkeys out).
+/// A passkey's private key as the encrypted backup carries it, read from a real backup (the
+/// interface cannot copy it and the plain export leaves passkeys out).
 fn private_key_in_backup(e: &Engine, credential_id: &[u8]) -> String {
-    let snapshot = e.snapshot().unwrap();
+    let grant = e
+        .confirm_password("test master pw", GrantPurpose::ExportBackup)
+        .unwrap();
+    let sealed = e.export_backup(grant, "backup password").unwrap();
+    let (_, plain) = lp_engine::backup::open_versioned(&sealed, "backup password").unwrap();
+    let snapshot = lp_core::snapshot::VaultSnapshot::decode(&plain).unwrap();
     let wanted = b64u::encode(credential_id);
     let current = |item: &lp_core::snapshot::SnapItem, key: &str| {
         item.fields

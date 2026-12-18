@@ -10,7 +10,8 @@ use clap::{Parser, Subcommand};
 use lp_core::passgen::PasswordOptions;
 use lp_engine::import_export::{read_import_file, read_import_keyfile};
 use lp_engine::{
-    Engine, EngineConfig, EngineEvent, FileSecretStore, ItemInput, ItemQuery, VaultStatus,
+    Engine, EngineConfig, EngineEvent, FileSecretStore, GrantPurpose, ItemInput, ItemQuery,
+    VaultStatus,
 };
 use lp_sync::discovery::{Discovery, DiscoveryEvent, SYNC_SERVICE};
 use lp_sync::netutil;
@@ -448,7 +449,7 @@ fn print_event(ev: &EngineEvent) {
     }
 }
 
-async fn wait_ctrl_c(engine: &Engine, until_paired: bool) -> Result<()> {
+async fn wait_ctrl_c(cli: &Cli, engine: &Engine, until_paired: bool) -> Result<()> {
     let mut rx = engine.subscribe();
     loop {
         tokio::select! {
@@ -468,7 +469,24 @@ async fn wait_ctrl_c(engine: &Engine, until_paired: bool) -> Result<()> {
                         line.trim().eq_ignore_ascii_case("y")
                     })
                     .await?;
-                    engine.invite_respond(req.request_id, answer)?;
+                    // Approving needs the master password again (issue #6).
+                    let grant = if answer {
+                        let id = req.request_id;
+                        let grant = tokio::task::block_in_place(|| {
+                            let pw = password(cli, "Master password: ")?;
+                            Ok::<_, anyhow::Error>(engine.confirm_password(&pw, GrantPurpose::ApproveJoin(id)))
+                        })?;
+                        match grant {
+                            Ok(g) => Some(g),
+                            Err(e) => {
+                                println!("{e}: request denied");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    engine.invite_respond(req.request_id, grant.is_some(), grant)?;
                 }
                 Ok(ev) => {
                     print_event(&ev);
@@ -556,6 +574,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // `lp invite --yes` approves joins with no per-request password check (issue #6): the CLI has
+    // no quick unlock, so `invite` has just asked for the master password to unlock.
     let auto_approve = matches!(cli.cmd, Cmd::Invite { yes: true });
     let engine = open(&cli, auto_approve)?;
     match &cli.cmd {
@@ -764,14 +784,14 @@ async fn main() -> Result<()> {
                 "Code expires in {} minutes. Ctrl+C to cancel.",
                 inv.expires_in_secs / 60
             );
-            wait_ctrl_c(&engine, true).await?;
+            wait_ctrl_c(&cli, &engine, true).await?;
             engine.invite_cancel();
         }
         Cmd::Serve => {
             engine.start_sync().await?;
             println!("Syncing in the background (vault stays locked). Ctrl+C to stop.");
             println!("Addresses: {:?}", engine.sync_status().listen_addrs);
-            wait_ctrl_c(&engine, false).await?;
+            wait_ctrl_c(&cli, &engine, false).await?;
         }
         Cmd::Sync { addr } => {
             engine.start_sync().await?;
@@ -840,9 +860,11 @@ async fn main() -> Result<()> {
             plain,
             file_password_env,
         } => {
-            unlock(&cli, &engine)?;
+            // A fresh master password check for the export, also when the vault was unlocked.
+            let vault_pw = unlock_with_password(&cli, &engine)?;
             if *plain {
-                let json = Zeroizing::new(engine.export_json()?);
+                let grant = engine.confirm_password(&vault_pw, GrantPurpose::ExportJson)?;
+                let json = Zeroizing::new(engine.export_json(grant)?);
                 lp_files::write(file, json.as_bytes())?;
                 println!(
                     "wrote UNENCRYPTED export to {} — keep it safe and delete it when done",
@@ -861,7 +883,8 @@ async fn main() -> Result<()> {
                     ),
                     None => Zeroizing::new(rpassword::prompt_password("Backup password: ")?),
                 };
-                lp_files::write(file, &engine.export_backup(&pw)?)?;
+                let grant = engine.confirm_password(&vault_pw, GrantPurpose::ExportBackup)?;
+                lp_files::write(file, &engine.export_backup(grant, &pw)?)?;
                 println!("wrote encrypted backup to {}", file.display());
             }
         }

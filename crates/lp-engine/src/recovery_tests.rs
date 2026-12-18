@@ -701,7 +701,8 @@ async fn a_ctx_from_before_the_switch_cannot_write_the_new_vault() {
                 sk: SigningKey::generate().unwrap(),
                 nk: Key32::random().unwrap(),
                 noise: NoiseKeypair::generate().unwrap(),
-            }
+            },
+            false,
         ),
         Err(EngineError::VaultReplaced)
     ));
@@ -776,18 +777,50 @@ async fn no_file_holds_a_plaintext_secret_after_recovery() {
 }
 
 #[test]
+fn a_pending_password_requirement_survives_a_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = single(dir.path());
+    // Settings off, so only the carried-over state can make these pending afterwards.
+    e.set_pending_for_tests(true, true);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let p = rt.block_on(e.recovery_preview(PW)).unwrap();
+    rt.block_on(e.recovery_commit(&p.token)).unwrap();
+    assert_eq!(e.pending_for_tests(), (true, true));
+    // And with the OS-lock setting on, a switch assumes an unseen OS lock.
+    e.set_pending_for_tests(false, false);
+    let on = crate::UnlockPolicy {
+        require_after_os_lock: true,
+        memory_only: false,
+    };
+    e.set_unlock_policy(on, None).unwrap();
+    let p = rt.block_on(e.recovery_preview(PW)).unwrap();
+    rt.block_on(e.recovery_commit(&p.token)).unwrap();
+    assert_eq!(e.pending_for_tests(), (true, false));
+}
+
+#[test]
 fn quick_unlock_is_turned_off_by_a_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let e = single(dir.path());
     let quick = Key32::random().unwrap();
-    e.quick_unlock_enable(&quick).unwrap();
+    let grant = e
+        .confirm_password(PW, GrantPurpose::QuickUnlockEnable)
+        .unwrap();
+    e.quick_unlock_enable(&quick, grant).unwrap();
     assert!(e.quick_unlock_enabled());
+    // The unlock policy is this device's: the new generation keeps it.
+    let policy = crate::UnlockPolicy {
+        require_after_os_lock: true,
+        memory_only: true,
+    };
+    e.set_unlock_policy(policy, None).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let p = rt.block_on(e.recovery_preview(PW)).unwrap();
     assert!(p.effects.quick_unlock_will_be_disabled);
     let report = rt.block_on(e.recovery_commit(&p.token)).unwrap();
     assert!(report.quick_unlock_was_enabled);
     assert!(!e.quick_unlock_enabled());
+    assert_eq!(e.unlock_policy(), policy);
     e.lock();
     assert!(e.unlock_quick(&quick).is_err());
     let archive = Store::open(&generation::db_path(dir.path(), 0)).unwrap();
@@ -1092,7 +1125,15 @@ async fn a_vault_being_replaced_refuses_every_write_sync_and_pairing() {
     e.start_sync().await.unwrap();
     let id = e.list_items(&ItemQuery::default()).unwrap()[0].id.clone();
     let snapshot = e.snapshot().unwrap();
-    let backup = e.export_backup("backup password").unwrap();
+    let backup = e
+        .export_backup(
+            e.confirm_password(PW, GrantPurpose::ExportBackup).unwrap(),
+            "backup password",
+        )
+        .unwrap();
+    let quick_grant = e
+        .confirm_password(PW, GrantPurpose::QuickUnlockEnable)
+        .unwrap();
     // Stopped right after freezing: the engine stays as a running recovery has it.
     e.set_recovery_hooks(Hooks {
         ttl: None,
@@ -1116,9 +1157,9 @@ async fn a_vault_being_replaced_refuses_every_write_sync_and_pairing() {
     );
     frozen(e.start_sync().await);
     frozen(e.invite_start().map(|_| ()));
-    frozen(e.invite_respond(1, true));
+    frozen(e.invite_respond(1, true, None));
     frozen(e.change_master_password(PW, "another master pw"));
-    frozen(e.quick_unlock_enable(&Key32::random().unwrap()));
+    frozen(e.quick_unlock_enable(&Key32::random().unwrap(), quick_grant));
     frozen(e.recovery_preview(PW).await.map(|_| ()));
     frozen(e.leave_vault());
     assert!(e.recovery_status().unwrap().in_progress);

@@ -31,7 +31,7 @@ import {
   skippedSummary,
 } from "../lib/recovery";
 import { canScan, scanQr } from "../lib/scan";
-import { Badge, Button, Card, ErrorText, Modal, PasswordInput, TextInput } from "../components/ui";
+import { Badge, Button, Card, ConfirmPasswordModal, ErrorText, Modal, PasswordInput, TextInput } from "../components/ui";
 import { useToast } from "../components/Toaster";
 
 function useMounted() {
@@ -88,30 +88,25 @@ function DeviceRow({ d, thisDeviceLabel = "This device" }: { d: RecoveryDevice; 
 /** Offered after a replacement that turned quick unlock off. */
 function QuickUnlockAgain({ kind, onInfoChange }: { kind: AppInfo["quickUnlock"]["kind"]; onInfoChange: () => void }) {
   const toast = useToast();
-  const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [done, setDone] = useState(false);
   const what = kind === "windowsHello" ? "Windows Hello" : kind === "biometric" ? "fingerprint or face" : "quick";
-  const enable = async () => {
-    setBusy(true);
-    try {
-      await api.quickUnlockEnable();
-      setDone(true);
-      toast("Quick unlock is on");
-      onInfoChange();
-    } catch (e) {
-      if (errorText(e) !== "cancelled") toast(errorText(e), "error");
-    } finally {
-      setBusy(false);
-    }
+  // The master password was cleared after the replacement, so it is asked again here (issue #6).
+  const enable = async (password: string) => {
+    await api.quickUnlockEnable(password);
+    setDone(true);
+    toast("Quick unlock is on");
+    onInfoChange();
   };
   return (
     <div className="flex flex-wrap items-center gap-3 rounded-lg bg-slate-50 px-3 py-2 text-sm dark:bg-slate-800/60">
       <span className="min-w-0 flex-1">{done ? `Unlocking with ${what} is on again.` : `Unlocking with ${what} was turned off. Your master password still works.`}</span>
       {!done && (
-        <Button busy={busy} onClick={enable}>
+        <Button onClick={() => setConfirming(true)}>
           Turn it on again
         </Button>
       )}
+      <ConfirmPasswordModal action={confirming ? "Turn on quick unlock" : null} onConfirm={enable} onClose={() => setConfirming(false)} />
     </div>
   );
 }
@@ -241,6 +236,7 @@ export function RecoveryDialog({ info, onClose, onInfoChange }: { info: AppInfo;
               ? "This vault is in the old format. Upgrading makes a new vault with new keys from this device's copy. "
               : "Replacing the vault makes a new vault with new keys from this device's copy. "}
             Every other device must pair again, and the old vault stays on this device as a private archive.
+            {!legacy && " New keys only protect the vault from now on, so change any password that may already have been copied at its website."}
           </p>
           <p className="text-sm text-slate-600 dark:text-slate-400">Enter your master password to see what would change. Nothing changes yet.</p>
           <PasswordInput label="Master password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus disabled={busy} />
@@ -821,6 +817,7 @@ export function RecoverySection({ info, onInfoChange }: { info: AppInfo; onInfoC
               ? "This vault is in the old format. Upgrading replaces it with a new vault made from this device's copy."
               : "Use this to remove a lost device, or after a security problem."}{" "}
             Replacing the vault makes a new vault with new keys from this device's copy. Every other device must pair again, and the old vault stays on this device as a private archive.
+            {!legacy && " New keys only protect the vault from now on, so change any password that may already have been copied at its website."}
           </p>
         </div>
         <div className="flex items-center justify-between gap-4 px-4 py-3">

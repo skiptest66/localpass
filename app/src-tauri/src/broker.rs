@@ -220,6 +220,8 @@ struct WaitingState {
     next: u64,
     /// (token, the check that waits).
     entries: Vec<(u64, UserCheck)>,
+    /// Tokens the user cancelled (Cancel, Esc, closing the window) whose wait has not ended yet.
+    cancelled: Vec<u64>,
 }
 
 /// What the unlock screen shows: the client waiting, if any, and what its request would do
@@ -263,13 +265,56 @@ impl UnlockWaiting {
     fn remove(&self, token: u64) -> WaitingView {
         let mut state = self.state.lock().expect("unlock waiting");
         state.entries.retain(|(t, _)| *t != token);
+        state.cancelled.retain(|t| *t != token);
         state.version += 1;
         state.view()
+    }
+
+    /// Cancels every unlock waiting now: they leave the screen at once and their waits end
+    /// without an unlock, also if the vault is unlocked before they notice. None when nothing
+    /// was waiting.
+    fn cancel(&self) -> Option<WaitingView> {
+        let mut state = self.state.lock().expect("unlock waiting");
+        if state.entries.is_empty() {
+            return None;
+        }
+        let tokens: Vec<u64> = state.entries.drain(..).map(|(t, _)| t).collect();
+        state.cancelled.extend(tokens);
+        state.version += 1;
+        Some(state.view())
+    }
+
+    fn is_cancelled(&self, token: u64) -> bool {
+        let state = self.state.lock().expect("unlock waiting");
+        state.cancelled.contains(&token)
+    }
+
+    /// Waits until the vault is unlocked, the user cancels `token`, or `timeout` passes. A cancel
+    /// wins over an unlock seen at the same time, so a later manual unlock never completes it.
+    async fn wait(&self, token: u64, timeout: Duration, unlocked: impl Fn() -> bool) -> WaitEnd {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if self.is_cancelled(token) {
+                return WaitEnd::Cancelled;
+            }
+            if unlocked() {
+                return WaitEnd::Unlocked;
+            }
+        }
+        WaitEnd::TimedOut
     }
 
     pub fn view(&self) -> WaitingView {
         self.state.lock().expect("unlock waiting").view()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitEnd {
+    Unlocked,
+    Cancelled,
+    TimedOut,
 }
 
 /// A client's unlock that the screen is told about; dropped (unlocked, refused, timed out, or the
@@ -447,6 +492,14 @@ impl AppHost {
         self.waiting.view()
     }
 
+    /// The user cancelled the browser's unlock (Cancel, Esc, or closing the window): every unlock
+    /// waiting now ends without unlocking and the screen stops naming it. The vault stays locked.
+    pub fn cancel_unlock(&self) {
+        if let Some(view) = self.waiting.cancel() {
+            self.emit_waiting(view);
+        }
+    }
+
     fn emit_waiting(&self, view: WaitingView) {
         let _ = self.app.emit(
             "lp-event",
@@ -593,7 +646,9 @@ impl Host for AppHost {
                 return UnlockOutcome::UNLOCKED_UNSHOWN;
             }
             let mut window = self.prompt_window(PromptKind::Unlock);
-            if self.engine.quick_unlock_enabled()
+            // Not when only the master password may unlock now (issue #4): the unlock screen
+            // then asks for it.
+            if self.engine.quick_unlock_allowed_now()
                 && crate::commands::quick_unlock(&self.engine, true)
                     .await
                     .is_ok()
@@ -604,22 +659,50 @@ impl Host for AppHost {
                 return UnlockOutcome::UNLOCKED_UNSHOWN;
             }
             // Show the unlock screen, saying who is waiting and for what, and wait for the user.
-            let _waiting = Waiting::new(self, check);
+            // How the window was before the prompt: (visible, minimized). None without a window.
+            #[cfg(windows)]
+            let before = self.app.get_webview_window("main").map(|w| {
+                (
+                    w.is_visible().unwrap_or(false),
+                    w.is_minimized().unwrap_or(false),
+                )
+            });
+            let waiting = Waiting::new(self, check);
             window.raise().await;
-            let deadline = Instant::now() + Duration::from_secs(110);
-            while Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                if self.engine.status() == VaultStatus::Unlocked {
-                    window.ended("unlocked");
-                    // It counts as this request's check only if the screen named this request.
-                    return if self.waiting.shown() == Some(check.request) {
-                        UnlockOutcome::unlocked_showing(check)
-                    } else {
-                        UnlockOutcome::UNLOCKED_UNSHOWN
-                    };
+            let end = self
+                .waiting
+                .wait(waiting.token, Duration::from_secs(110), || {
+                    self.engine.status() == VaultStatus::Unlocked
+                })
+                .await;
+            if end == WaitEnd::Unlocked {
+                window.ended("unlocked");
+                // It counts as this request's check only if the screen named this request.
+                return if self.waiting.shown() == Some(check.request) {
+                    UnlockOutcome::unlocked_showing(check)
+                } else {
+                    UnlockOutcome::UNLOCKED_UNSHOWN
+                };
+            }
+            drop(waiting);
+            // Off Linux nothing puts the window back (Linux: `prompt_window.rs`): once no browser
+            // waits, a hidden window is hidden and a minimized one minimized again; one on screen stays.
+            #[cfg(windows)]
+            if let Some((was_visible, was_minimized)) = before
+                && self.waiting.view().name.is_none()
+                && let Some(w) = self.app.get_webview_window("main")
+            {
+                if !was_visible {
+                    let _ = w.hide();
+                } else if was_minimized {
+                    let _ = w.minimize();
                 }
             }
-            window.ended("timed out");
+            window.ended(if end == WaitEnd::Cancelled {
+                "cancelled"
+            } else {
+                "timed out"
+            });
             UnlockOutcome::NOT_UNLOCKED
         })
     }
@@ -999,6 +1082,57 @@ mod tests {
         assert_eq!(w.view(), v4);
         // Removing twice changes nothing but the version.
         assert_eq!(w.remove(firefox).name, None);
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    /// Issue #2: Cancel ends every waiting browser unlock at once, takes it off the screen, and
+    /// an unlock afterwards does not complete it.
+    #[test]
+    fn a_cancelled_unlock_ends_locked_even_if_the_vault_is_unlocked_afterwards() {
+        let w = UnlockWaiting::default();
+        let fill = lp_broker::Action::FillLogin;
+        let (first, _) = w.add(&check(1, "Chrome extension", fill, Some("example.com")));
+        let (second, before) = w.add(&check(2, "Edge extension", fill, Some("example.org")));
+
+        let after = w.cancel().expect("two were waiting");
+        assert_eq!(after.name, None, "the waiting notice is cleared at once");
+        assert_eq!(after.what, None);
+        assert!(after.version > before.version);
+        assert_eq!(w.shown(), None);
+        assert_eq!(w.cancel(), None, "nothing left to cancel");
+
+        // The user unlocks the vault by hand after cancelling: both waits still end cancelled.
+        let unlocked = || true;
+        for token in [first, second] {
+            assert_eq!(
+                block_on(w.wait(token, Duration::from_secs(5), unlocked)),
+                WaitEnd::Cancelled
+            );
+            // What the `Waiting` guard does when the wait ends.
+            assert_eq!(w.remove(token).name, None);
+        }
+        assert!(!w.is_cancelled(first) && !w.is_cancelled(second));
+
+        // A request that comes later is not affected by the earlier cancel.
+        let (third, _) = w.add(&check(3, "Chrome extension", fill, Some("example.com")));
+        assert!(!w.is_cancelled(third));
+        assert_eq!(
+            block_on(w.wait(third, Duration::from_secs(5), unlocked)),
+            WaitEnd::Unlocked
+        );
+        assert_eq!(w.shown(), Some(3));
+        // Not unlocked and not cancelled: it runs out.
+        assert_eq!(
+            block_on(w.wait(third, Duration::from_millis(400), || false)),
+            WaitEnd::TimedOut
+        );
     }
 
     /// B-3: a removal whose file cannot be written leaves memory and file as they were, still

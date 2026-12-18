@@ -109,3 +109,13 @@ checksums and attests it). To make that possible the PKGBUILD now builds the com
 (`git+file://`), the Firefox add-on is optional (`packaging/arch/localpass-firefox.xpi` beside the PKGBUILD), and
 `scripts/release.ts` bumps its `pkgver` (and resets `pkgrel`). Checked: the job's steps in a local `archlinux:base-devel`
 container (pass, ~21 min), `release.ts --check`, `makepkg --printsrcinfo`, actionlint. Not yet run on GitHub.
+
+### 2026-12-18: v0.4.1 tag, release run failed, Firefox dropped
+- Advisory review: lockfile updates fix the advisories for serde_json, snow and curve25519-dalek 5; the remaining
+  advisory exceptions were renewed to 2027-01-31, and a new exception covers curve25519-dalek 4.1.3.
+- PR #8 merged. Tag v0.4.1 was pushed, but its release run failed at "Sign with Mozilla" (AMO 403, new distribution
+  agreement); the RPM and Arch jobs waited for that job and were skipped, so no v0.4.1 release exists.
+- The owner dropped Firefox: it is no longer built, signed, released or tested. The `firefox` release job, the steps
+  that put the XPI into the RPM and Arch packages, the CI Firefox e2e and the PKGBUILD's optional XPI are removed; the
+  Firefox code stays in the repo unmaintained. The Firefox checks under "Verification" no longer apply.
+- Further fixes go on branch `0.4.1`; a release is made only when the owner asks.

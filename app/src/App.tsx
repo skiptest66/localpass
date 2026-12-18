@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Globe, KeyRound, ShieldQuestion } from "lucide-react";
 import { api, errorText, onEvent, type AppInfo, type ClientKind, type PairingRequest } from "./lib/api";
 import { platformLabel } from "./lib/format";
-import { Button, Modal, Spinner } from "./components/ui";
+import { Button, ConfirmPasswordModal, Modal, Spinner } from "./components/ui";
 import { useToast } from "./components/Toaster";
 import { Onboarding } from "./screens/Onboarding";
 import { Unlock } from "./screens/Unlock";
@@ -215,9 +215,21 @@ export default function App() {
     setOverwrite(null);
   };
 
+  // Approving asks for the master password first (issue #6); denying needs none.
+  const [approving, setApproving] = useState<number | null>(null);
   const respond = (approve: boolean) => {
     if (!pairing) return;
-    api.inviteRespond(pairing.requestId, approve).catch(() => {});
+    if (approve) {
+      setApproving(pairing.requestId);
+      return;
+    }
+    api.inviteRespond(pairing.requestId, false).catch(() => {});
+    setPairing(null);
+    setApproving(null);
+  };
+  const approve = async (password: string) => {
+    if (!pairing) return;
+    await api.inviteRespond(pairing.requestId, true, password);
     setPairing(null);
   };
 
@@ -348,6 +360,7 @@ export default function App() {
           </div>
         )}
       </Modal>
+      <ConfirmPasswordModal action={pairing && approving === pairing.requestId ? `Approve ${pairing.deviceName}` : null} onConfirm={approve} onClose={() => setApproving(null)} />
     </>
   );
 }

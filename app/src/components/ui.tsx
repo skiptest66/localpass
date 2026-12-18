@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
 import { Eye, EyeOff, Loader2, X } from "lucide-react";
 import { createModalStack, wrapFocus } from "../lib/modalStack";
+import { errorText } from "../lib/api";
 
 type Variant = "primary" | "secondary" | "ghost" | "danger";
 
@@ -291,6 +292,75 @@ export function Modal({ open, onClose, title, children, footer, wide = false, lo
         {footer && <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-3 dark:border-slate-800">{footer}</div>}
       </div>
     </div>
+  );
+}
+
+/**
+ * Asks for the vault's master password before a sensitive action (issue #6: exports, approving a
+ * device, turning on quick unlock), however the vault was unlocked. Open while `action` (shown as
+ * the action's name) is set; `onConfirm` gets the password and does the action in Rust, which
+ * checks it. An error (a wrong password) stays in the dialog for a retry; Cancel aborts, and so
+ * does a "cancelled" answer (the user backed out of a Hello or biometric sheet).
+ */
+export function ConfirmPasswordModal({ action, onConfirm, onClose }: { action: string | null; onConfirm: (password: string) => Promise<void>; onClose: () => void }) {
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const formId = useId();
+  useEffect(() => {
+    setPassword("");
+    setError(null);
+  }, [action]);
+  const submit = async () => {
+    if (!password || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onConfirm(password);
+      setPassword("");
+      onClose();
+    } catch (e) {
+      // Backing out of the Windows Hello or biometric sheet ends quietly, as it always did.
+      if (errorText(e) === "cancelled") {
+        setPassword("");
+        onClose();
+        return;
+      }
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal
+      open={action !== null}
+      locked={busy}
+      onClose={onClose}
+      title="Confirm with your master password"
+      footer={
+        <>
+          <Button variant="ghost" disabled={busy} onClick={onClose}>
+            Cancel
+          </Button>
+          <Button variant="primary" type="submit" form={formId} busy={busy} disabled={!password}>
+            {action}
+          </Button>
+        </>
+      }
+    >
+      <form
+        id={formId}
+        className="space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <p className="text-sm text-slate-600 dark:text-slate-400">{action}: enter the master password of this vault to continue.</p>
+        <PasswordInput label="Master password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus />
+        <ErrorText>{error}</ErrorText>
+      </form>
+    </Modal>
   );
 }
 

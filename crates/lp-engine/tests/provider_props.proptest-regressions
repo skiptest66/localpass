@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9ce97d9efb0c80543da7396ff95c46eaf8e5fe60906302675e52cffae0cbfc68 # shrinks to request = Object {"key": String("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="), "op": String("unlockQuick")}
+cc f1a54ed3dcd4c02bb43b685d5d19ba2045092fafaa4ede5fb08b41fadc5af44f # shrinks to key = "AAAAAAAAAAAAAJAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+cc 99ef56857a9f1a8538ef4604304750cc7ca627b4871f3e4a42729f39dafb6570 # shrinks to raw = "", request = Object {"key": String("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="), "op": String("unlockQuick")}

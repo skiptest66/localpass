@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Folder, FolderPlus, KeyRound, Laptop, Lock, Pencil, Settings as SettingsIcon, Star, Trash2, Vault as VaultIcon, X } from "lucide-react";
+import { Folder, FolderPlus, KeyRound, Laptop, Lock, LockKeyhole, Pencil, Settings as SettingsIcon, Star, Trash2, Vault as VaultIcon, X } from "lucide-react";
 import { api, errorText, type AppInfo, type FolderView, type SyncStatus } from "../lib/api";
 import { timeAgo } from "../lib/format";
 import { ask } from "@tauri-apps/plugin-dialog";
@@ -103,6 +103,20 @@ export function Shell({ info, lastSyncMs, onInfoChange }: { info: AppInfo; lastS
   };
 
   const lock = () => api.lock().catch((e) => toast(errorText(e), "error"));
+  // The next unlock then needs the master password, also after a restart (issue #4).
+  const lockRequirePassword = () => api.lockRequirePassword().catch((e) => toast(errorText(e), "error"));
+  const lockButtons = (
+    <>
+      <IconButton label="Lock" onClick={lock}>
+        <Lock className="size-4" />
+      </IconButton>
+      {info.quickUnlock.enabled && (
+        <IconButton label="Lock and require password" onClick={lockRequirePassword}>
+          <LockKeyhole className="size-4" />
+        </IconButton>
+      )}
+    </>
+  );
 
   const isSection = (k: Section["kind"], id?: string) => page.page === "vault" && page.section.kind === k && (!id || (page.section.kind === "folder" && page.section.id === id));
   const online = sync?.peers.filter((p) => p.visible).length ?? 0;
@@ -179,9 +193,7 @@ export function Shell({ info, lastSyncMs, onInfoChange }: { info: AppInfo; lastS
             </div>
             <div className="text-xs text-slate-500">Last sync {timeAgo(lastSyncMs)}</div>
           </button>
-          <IconButton label="Lock" onClick={lock}>
-            <Lock className="size-4" />
-          </IconButton>
+          {lockButtons}
         </div>
       </aside>
 
@@ -189,9 +201,7 @@ export function Shell({ info, lastSyncMs, onInfoChange }: { info: AppInfo; lastS
         <KeyRound className="size-5 text-indigo-600" />
         <span className="flex-1 font-semibold">LocalPass</span>
         <span className={`size-2 rounded-full ${online > 0 ? "bg-emerald-500" : "bg-slate-300"}`} title={syncLine} />
-        <IconButton label="Lock" onClick={lock}>
-          <Lock className="size-4" />
-        </IconButton>
+        {lockButtons}
       </header>
 
       <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">

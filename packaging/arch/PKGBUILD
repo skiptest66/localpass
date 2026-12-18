@@ -1,7 +1,6 @@
 # Builds LocalPass from the repository this file is in, at its committed HEAD: makepkg clones it, so
 # uncommitted changes are not packaged. bun is not an Arch package: install it from https://bun.sh and
-# have it on PATH (e.g. ~/.bun/bin) before running makepkg. To include the signed Firefox add-on, put it
-# beside this file as localpass-firefox.xpi (the release workflow does that when it has one).
+# have it on PATH (e.g. ~/.bun/bin) before running makepkg.
 pkgname=localpass
 pkgver=0.4.1
 pkgrel=1
@@ -33,9 +32,6 @@ package() {
   install -Dm755 "$srcdir/target/release/localpass" "$pkgdir/usr/bin/localpass"
   install -d "$pkgdir/usr/lib/localpass/extension"
   cp -r --no-preserve=ownership extension/dist/. "$pkgdir/usr/lib/localpass/extension/"
-  if [[ -f "$startdir/localpass-firefox.xpi" ]]; then
-    install -Dm644 "$startdir/localpass-firefox.xpi" "$pkgdir/usr/lib/localpass/firefox/localpass-firefox.xpi"
-  fi
   sed -e 's/{{#if comment}}//; s/{{\/if}}//; s/{{comment}}/Fully local password manager with LAN sync/' \
       -e 's/{{exec}}/localpass/; s/{{icon}}/localpass/; s/{{categories}}/Utility;/' \
       app/src-tauri/linux/localpass.desktop > localpass.desktop

@@ -22,6 +22,7 @@ pub mod secret;
 mod session;
 pub mod snapshot;
 pub mod survivor;
+pub mod unlock_policy;
 pub mod webauthn_json;
 
 use std::collections::BTreeMap;
@@ -80,6 +81,7 @@ pub use survivor::{
     SurvivorChange, SurvivorEffects, SurvivorNewVault, SurvivorPreview, SurvivorReport,
     SurvivorSkipped, SurvivorThisVault,
 };
+pub use unlock_policy::{PasswordReason, UnlockPolicy};
 
 use keys::{VaultKeys, meta};
 use session::Unlocked;
@@ -96,6 +98,9 @@ pub struct EngineConfig {
     pub kdf: KdfParams,
     /// Approve join requests without asking (CLI `invite --yes`, tests).
     pub auto_approve_joins: bool,
+    /// An id of the current OS boot, read by the front end (`None` if unknown). Quick unlock
+    /// works only in a boot in which the master password was entered (`unlock_policy.rs`).
+    pub boot_id: Option<String>,
     /// The format this engine treats as current. Always [`CURRENT_VAULT_FORMAT`] outside tests:
     /// only [`EngineConfig::with_current_vault_format`] (test builds) changes it.
     current_vault_format: u32,
@@ -109,6 +114,7 @@ impl EngineConfig {
             sync: SyncConfig::default(),
             kdf: KdfParams::DEFAULT,
             auto_approve_joins: false,
+            boot_id: None,
             current_vault_format: CURRENT_VAULT_FORMAT,
         }
     }
@@ -129,6 +135,27 @@ impl EngineConfig {
 
 /// Defined in `lp-core` so the broker's clients can name it without the engine.
 pub use lp_core::status::VaultStatus;
+
+/// The action a fresh master password check ([`Engine::confirm_password`]) is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantPurpose {
+    ExportJson,
+    ExportBackup,
+    /// Approving the pairing request with this id.
+    ApproveJoin(u64),
+    QuickUnlockEnable,
+    /// Turning off a setting of [`UnlockPolicy`].
+    WeakenUnlockPolicy,
+}
+
+/// Proof that the master password was just checked for one action in this session. Made only by
+/// [`Engine::confirm_password`] and used up by the gated call; any lock, unlock or vault
+/// replacement in between makes it worthless ([`EngineError::PasswordCheckExpired`]).
+#[derive(Debug)]
+pub struct PasswordGrant {
+    purpose: GrantPurpose,
+    session: u64,
+}
 
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
@@ -253,12 +280,19 @@ pub(crate) struct Inner {
     /// A recovery preview is being made or is pending (`recovery.rs`): sync stays off so no
     /// incoming change makes the preview stale. Writes still work (and make it stale).
     sync_paused: AtomicBool,
-    approvals: Mutex<BTreeMap<u64, oneshot::Sender<bool>>>,
+    /// Pending join approvals: the answer channel and the session generation the request was
+    /// heard in (an approval only counts in that same session).
+    approvals: Mutex<BTreeMap<u64, (oneshot::Sender<bool>, u64)>>,
     next_request: AtomicU64,
     /// The session generation (9.3b): grows on every unlock, lock and vault replacement, so an
     /// approval given in one session can be told apart from the next one. Changed only while the
     /// session lock is held (or the vault slot is being emptied).
     session_generation: AtomicU64,
+    /// The master password unlocked the vault in this process (`unlock_policy.rs`).
+    password_unlocked_this_run: AtomicBool,
+    /// Counts [`Engine::note_os_lock`] calls, so a password unlock clears only the OS locks
+    /// that came before its password was checked (`unlock_policy.rs`).
+    os_locks: AtomicU64,
     /// The one pending recovery preview (its secrets are wiped on drop).
     preview: Mutex<Option<recovery::Preview>>,
     /// The one open survivor review (`survivor.rs`): its staged generation is rolled back and
@@ -297,6 +331,8 @@ impl Engine {
                 approvals: Mutex::new(BTreeMap::new()),
                 next_request: AtomicU64::new(1),
                 session_generation: AtomicU64::new(0),
+                password_unlocked_this_run: AtomicBool::new(false),
+                os_locks: AtomicU64::new(0),
                 preview: Mutex::new(None),
                 survivor: Mutex::new(None),
                 generations: Mutex::new(()),
@@ -305,6 +341,8 @@ impl Engine {
             }),
         };
         engine.load_vault(state.active)?;
+        // An OS lock while no LocalPass ran could not be seen: assume one (`unlock_policy.rs`).
+        engine.assume_unseen_os_lock();
         Ok(engine)
     }
 
@@ -591,6 +629,7 @@ impl Engine {
         initial_ops: &[SignedOp],
         join_proof: Option<&[SignedOp]>,
     ) -> Result<()> {
+        let os_locks = self.os_locks_seen();
         let me = keys.sk.device_id();
         let op_version = format::op_version(format)
             .ok_or_else(|| EngineError::Unsupported(format!("unknown vault format {format}")))?;
@@ -638,6 +677,8 @@ impl Engine {
             *guard = Some(session);
             self.session_changed();
         }
+        // The master password was just set (new vault) or entered (join) here.
+        self.record_password_unlock(os_locks);
         self.emit(EngineEvent::Status(VaultStatus::Unlocked));
         Ok(())
     }
@@ -691,10 +732,14 @@ impl Engine {
         if self.status() == VaultStatus::Unlocked {
             return Ok(());
         }
+        // Before the slow check: an OS lock during it still counts afterwards.
+        let os_locks = self.os_locks_seen();
         let (salt, params, blob) = unlock_meta(&ctx)?;
         let kek = derive_kek(password, &salt, params)?;
         let keys = keys::open_vault_keys(&kek, b"vault", &ctx.vault_id, &ctx.me, &blob)?;
-        self.finish_unlock(&ctx, keys)
+        self.finish_unlock(&ctx, keys, false)?;
+        self.record_password_unlock(os_locks);
+        Ok(())
     }
 
     /// Checks the master password without changing any state (the vault stays locked or
@@ -711,7 +756,34 @@ impl Engine {
         }
     }
 
-    fn finish_unlock(&self, ctx: &Arc<VaultCtx>, keys: VaultKeys) -> Result<()> {
+    /// Checks the master password of the unlocked vault for one sensitive action (exports, a
+    /// device approval, turning on quick unlock), however the session was unlocked. A wrong
+    /// password is [`EngineError::WrongPassword`]. Runs Argon2id: call off the UI thread.
+    pub fn confirm_password(&self, password: &str, purpose: GrantPurpose) -> Result<PasswordGrant> {
+        let (session, status) = self.session_state();
+        if status != VaultStatus::Unlocked {
+            return Err(EngineError::Locked);
+        }
+        if !self.verify_password(password)? {
+            return Err(EngineError::WrongPassword);
+        }
+        let grant = PasswordGrant { purpose, session };
+        // A lock or replacement during the slow check already voids it.
+        self.check_grant(&grant, purpose)?;
+        Ok(grant)
+    }
+
+    /// The grant is for exactly `purpose` and from the current session.
+    fn check_grant(&self, grant: &PasswordGrant, purpose: GrantPurpose) -> Result<()> {
+        if grant.purpose != purpose || grant.session != self.session_generation() {
+            return Err(EngineError::PasswordCheckExpired);
+        }
+        Ok(())
+    }
+
+    /// `quick`: the keys came from quick unlock, which the unlock policy is checked for again
+    /// under the session lock.
+    fn finish_unlock(&self, ctx: &Arc<VaultCtx>, keys: VaultKeys, quick: bool) -> Result<()> {
         // A replaced vault gets no session.
         if ctx.phase.load(Ordering::SeqCst) == PHASE_RETIRED {
             return Err(EngineError::VaultReplaced);
@@ -732,6 +804,10 @@ impl Engine {
             let mut guard = self.session();
             if !self.is_active(ctx) {
                 return Err(EngineError::VaultReplaced);
+            }
+            if quick {
+                // A requirement set since the first check still applies.
+                self.check_quick_unlock_allowed()?;
             }
             *guard = Some(session);
             self.session_changed();
@@ -755,6 +831,8 @@ impl Engine {
             }
             was
         };
+        // A join request heard in this session cannot be approved in a later one.
+        self.refuse_pending_approvals();
         if was.is_some() {
             drop(was);
             self.emit(EngineEvent::Status(VaultStatus::Locked));
@@ -795,12 +873,16 @@ impl Engine {
 
     // ---- quick unlock (biometrics) ----
 
-    /// Stores the vault keys sealed with a platform-protected quick-unlock key.
-    pub fn quick_unlock_enable(&self, quick_key: &Key32) -> Result<()> {
+    /// Stores the vault keys sealed with a platform-protected quick-unlock key. Needs a
+    /// [`GrantPurpose::QuickUnlockEnable`] grant from this session.
+    pub fn quick_unlock_enable(&self, quick_key: &Key32, grant: PasswordGrant) -> Result<()> {
         let ctx = self.ctx()?;
         ctx.format.check_readable()?;
         ctx.check_live()?;
+        self.check_grant(&grant, GrantPurpose::QuickUnlockEnable)?;
         self.with_session(|s, ctx| {
+            // Under the session lock: no lock or unlock can land between this and the write.
+            self.check_grant(&grant, GrantPurpose::QuickUnlockEnable)?;
             let (nk, noise) = ctx
                 .net
                 .lock()
@@ -830,6 +912,8 @@ impl Engine {
             .is_some()
     }
 
+    /// Refused with [`EngineError::PasswordRequired`] unless
+    /// [`Engine::quick_unlock_allowed_now`] (`unlock_policy.rs`).
     pub fn unlock_quick(&self, quick_key: &Key32) -> Result<()> {
         let ctx = self.ctx()?;
         ctx.format.check_readable()?;
@@ -838,8 +922,10 @@ impl Engine {
             .store()
             .meta_get(meta::KEYS_QUICK)?
             .ok_or_else(|| EngineError::Invalid("quick unlock is off".into()))?;
+        // Before the key is tried at all.
+        self.check_quick_unlock_allowed()?;
         let keys = keys::open_vault_keys(quick_key, b"quick", &ctx.vault_id, &ctx.me, &blob)?;
-        self.finish_unlock(&ctx, keys)
+        self.finish_unlock(&ctx, keys, true)
     }
 
     /// Removes this device from its vault locally: deletes all data and keys of the active
@@ -1389,6 +1475,7 @@ impl Engine {
             })
             .unwrap_or_default();
         let my_name = self.device_name().unwrap_or_default();
+        let hidden = Self::hidden_devices(&ctx.replica.store());
         let removal = ctx.op_version == OpVersion::V1;
         let label = |id: &DeviceId| -> String {
             names
@@ -1419,11 +1506,79 @@ impl Engine {
                     removable: removal
                         && *id != ctx.me
                         && rec.status == lp_core::roster::DeviceStatus::Active,
+                    hidden: hidden.contains(&id.to_hex()),
+                    same_name_note: None,
                 }
             })
             .collect();
+        // Entries that share a name (a device that left and joined again keeps its name but
+        // gets a new identity): the most recently added is "newer", the others "older".
+        for i in 0..out.len() {
+            let same: Vec<u64> = out
+                .iter()
+                .filter(|d| d.name.to_lowercase() == out[i].name.to_lowercase())
+                .map(|d| d.added_ms)
+                .collect();
+            if same.len() > 1 {
+                let newest = same.iter().copied().max().unwrap_or_default();
+                out[i].same_name_note = Some(
+                    if out[i].added_ms == newest {
+                        "newer"
+                    } else {
+                        "older"
+                    }
+                    .to_string(),
+                );
+            }
+        }
         out.sort_by_key(|d| (!d.this_device, d.status != "active", d.name.to_lowercase()));
         Ok(out)
+    }
+
+    fn hidden_devices(store: &Store) -> Vec<String> {
+        match store.meta_get(meta::DEVICES_HIDDEN) {
+            Ok(Some(bytes)) => cbor::from_slice(&bytes).unwrap_or_else(|e| {
+                warn!(error = %e, "hidden device list unreadable; showing every device");
+                Vec::new()
+            }),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                warn!(error = %e, "hidden device list unreadable; showing every device");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Hides another device from this device's list. Display only: nothing is synced and the
+    /// device stays a member that can still sync; removing one in a format 2 vault means
+    /// replacing the vault (recovery). Works locked or unlocked.
+    pub fn hide_device(&self, device: &str) -> Result<()> {
+        self.set_device_hidden(device, true)
+    }
+
+    /// Shows a device hidden with [`Engine::hide_device`] again.
+    pub fn unhide_device(&self, device: &str) -> Result<()> {
+        self.set_device_hidden(device, false)
+    }
+
+    fn set_device_hidden(&self, device: &str, hide: bool) -> Result<()> {
+        let ctx = self.ctx()?;
+        let target = DeviceId::from_hex(device)?;
+        if hide && target == ctx.me {
+            return Err(EngineError::Invalid("this device cannot be hidden".into()));
+        }
+        if !ctx.replica.view().is_known(&target) {
+            return Err(EngineError::NotFound("device".into()));
+        }
+        let store = ctx.replica.store();
+        let mut hidden = Self::hidden_devices(&store);
+        let hex = target.to_hex();
+        hidden.retain(|h| *h != hex);
+        if hide {
+            hidden.push(hex);
+        }
+        store.meta_set(meta::DEVICES_HIDDEN, &cbor::to_vec(&hidden)?)?;
+        Ok(())
     }
 
     pub fn rename_this_device(&self, name: &str) -> Result<()> {
@@ -1510,50 +1665,89 @@ impl Engine {
         if let Some(s) = self.sync_service() {
             s.cancel_invite();
         }
-        for (_, tx) in std::mem::take(&mut *self.inner.approvals.lock().expect("approvals")) {
+        self.refuse_pending_approvals();
+    }
+
+    /// Answers every pending join request with no.
+    fn refuse_pending_approvals(&self) {
+        for (_, (tx, _)) in std::mem::take(&mut *self.inner.approvals.lock().expect("approvals")) {
             let _ = tx.send(false);
         }
     }
 
-    /// Answers a [`EngineEvent::PairingRequest`].
-    pub fn invite_respond(&self, request_id: u64, approve: bool) -> Result<()> {
+    /// Answers a [`EngineEvent::PairingRequest`]. Approving needs a
+    /// [`GrantPurpose::ApproveJoin`] grant for this very request, from the session the request
+    /// was heard in; without it the request stays pending (a retry can still approve or deny).
+    pub fn invite_respond(
+        &self,
+        request_id: u64,
+        approve: bool,
+        grant: Option<PasswordGrant>,
+    ) -> Result<()> {
         self.ensure_writable()?;
-        let tx = self
-            .inner
-            .approvals
-            .lock()
-            .expect("approvals")
-            .remove(&request_id)
+        let mut approvals = self.inner.approvals.lock().expect("approvals");
+        let heard_in = approvals
+            .get(&request_id)
+            .map(|(_, session)| *session)
             .ok_or_else(|| EngineError::NotFound("pairing request".into()))?;
-        let _ = tx.send(approve);
+        if heard_in != self.session_generation() {
+            // Left over from an earlier session: it can only be refused.
+            if let Some((tx, _)) = approvals.remove(&request_id) {
+                let _ = tx.send(false);
+            }
+            return Err(EngineError::PasswordCheckExpired);
+        }
+        if approve {
+            let grant = grant.ok_or(EngineError::PasswordCheckExpired)?;
+            self.check_grant(&grant, GrantPurpose::ApproveJoin(request_id))?;
+        }
+        if let Some((tx, _)) = approvals.remove(&request_id) {
+            let _ = tx.send(approve);
+        }
         Ok(())
     }
 
-    pub(crate) fn register_pairing_request(&self, req: &JoinRequest) -> oneshot::Receiver<bool> {
+    /// Registers a join request for the user's answer; also returns the session generation it
+    /// was heard in, which [`Engine::author_device_added`] checks again.
+    pub(crate) fn register_pairing_request(
+        &self,
+        req: &JoinRequest,
+    ) -> (oneshot::Receiver<bool>, u64) {
         let (tx, rx) = oneshot::channel();
         let id = self.inner.next_request.fetch_add(1, Ordering::SeqCst);
+        let session = self.session_generation();
         self.inner
             .approvals
             .lock()
             .expect("approvals")
-            .insert(id, tx);
+            .insert(id, (tx, session));
         self.emit(EngineEvent::PairingRequest(PairingRequest {
             request_id: id,
             device_name: req.name.clone(),
             platform: req.platform.clone(),
             fingerprint: req.keys.sign_pk.fingerprint(),
         }));
-        rx
+        (rx, session)
     }
 
-    /// Inviter side of an approved join: records the device and hands over keys.
-    pub(crate) fn author_device_added(&self, req: &JoinRequest) -> Result<JoinAccept> {
+    /// Inviter side of an approved join: records the device and hands over keys. `session` is
+    /// the session generation the approval belongs to (`None`: auto-approved, tests and CLI);
+    /// a lock, unlock or replacement since then refuses without writing anything.
+    pub(crate) fn author_device_added(
+        &self,
+        req: &JoinRequest,
+        session: Option<u64>,
+    ) -> Result<JoinAccept> {
         let inviter_addrs: Vec<String> = self
             .sync_service()
             .map(|s| s.listen_addrs().iter().map(ToString::to_string).collect())
             .unwrap_or_default();
         self.ensure_writable()?;
         let accept = self.with_session(|s, ctx| {
+            // Under the session lock, so no lock can land between this check and the write.
+            if session.is_some_and(|g| g != self.session_generation()) {
+                return Err(EngineError::PasswordCheckExpired);
+            }
             ctx.check_writable()?;
             let mut proof = ctx.replica.membership_proof()?;
             let genesis = match proof.first() {

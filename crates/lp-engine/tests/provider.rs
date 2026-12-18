@@ -7,12 +7,16 @@ use std::sync::Arc;
 
 use lp_core::crypto::{KdfParams, Key32, sha256};
 use lp_core::passkey::{FLAG_UV, b64u, parse_authenticator_data};
-use lp_engine::{Engine, EngineConfig, FileSecretStore, ItemInput, ItemQuery, provider};
+use lp_engine::{
+    Engine, EngineConfig, FileSecretStore, GrantPurpose, ItemInput, ItemQuery, provider,
+};
 use serde_json::{Value, json};
 
 fn engine(dir: &Path) -> Engine {
     let mut c = EngineConfig::new(dir, "test");
     c.kdf = KdfParams::insecure_for_tests();
+    // Quick unlock needs a known boot id (`unlock_policy.rs`).
+    c.boot_id = Some("boot".into());
     Engine::open(c, Arc::new(FileSecretStore::new(dir.join("device.key")))).unwrap()
 }
 
@@ -97,7 +101,10 @@ fn quick_unlock_key_unlocks() {
     let e = engine(dir.path());
     e.create_vault("master pw", "Phone").unwrap();
     let key = Key32::random().unwrap();
-    e.quick_unlock_enable(&key).unwrap();
+    let grant = e
+        .confirm_password("master pw", GrantPurpose::QuickUnlockEnable)
+        .unwrap();
+    e.quick_unlock_enable(&key, grant).unwrap();
     e.lock();
     assert_eq!(ok(&e, json!({"op": "status"}))["quickUnlock"], true);
 

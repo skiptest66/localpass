@@ -117,6 +117,7 @@ const CODES: &[&str] = &[
     "invalid",
     "unsupported",
     "passkeyExists",
+    "passwordRequired",
     "error",
 ];
 
