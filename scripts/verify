@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# The one command an agent runs before saying "done". Keep it under ~2 minutes.
+# Stops at the first failing step and prints only its last lines, to save context.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+# To run steps inside a container instead of the host, e.g.: RUN="docker compose exec -T app"
+RUN="${RUN:-}"
+TAIL="${VERIFY_TAIL:-60}"
+step() {
+  local dir="$1"; shift
+  printf '▶ (%s) %s\n' "$dir" "$*"
+  local out
+  if ! out=$(cd "$dir" && $RUN "$@" 2>&1); then
+    printf '%s\n' "$out" | tail -n "$TAIL"
+    printf '✗ verify failed at: %s\n' "$*"
+    exit 1
+  fi
+}
+
+step . cargo fmt --check
+step . cargo clippy --all-targets --quiet -- -D warnings
+step . cargo build -p lp-broker --examples --quiet
+step . cargo test --quiet
+step extension bun run typecheck
+step extension bun run test
+echo "✓ verify passed"

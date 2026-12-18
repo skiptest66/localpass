@@ -1,0 +1,47 @@
+# Builds LocalPass from the repository this file is in, at its committed HEAD: makepkg clones it, so
+# uncommitted changes are not packaged. bun is not an Arch package: install it from https://bun.sh and
+# have it on PATH (e.g. ~/.bun/bin) before running makepkg. To include the signed Firefox add-on, put it
+# beside this file as localpass-firefox.xpi (the release workflow does that when it has one).
+pkgname=localpass
+pkgver=0.4.0
+pkgrel=1
+pkgdesc='Fully local password manager with LAN sync'
+arch=(x86_64)
+url='https://github.com/testapp00001/localpass'
+license=(MIT)
+depends=(webkit2gtk-4.1 gtk3 libappindicator-gtk3 librsvg)
+makedepends=(cargo clang pkgconf git)
+# makepkg's -flto C objects (ring, SQLite) do not link into the Rust binary.
+options=(!lto)
+source=("localpass::git+file://$(realpath "$startdir/../..")")
+sha256sums=('SKIP')
+
+build() {
+  command -v bun >/dev/null || { echo 'bun is not on PATH (see https://bun.sh)' >&2; return 1; }
+  # rust-toolchain.toml would download the two Android targets.
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cd localpass/extension
+  bun install --frozen-lockfile
+  cd ../app
+  bun install --frozen-lockfile
+  bun run tauri build --no-bundle
+}
+
+package() {
+  cd localpass
+  install -Dm755 "$srcdir/target/release/localpass" "$pkgdir/usr/bin/localpass"
+  install -d "$pkgdir/usr/lib/localpass/extension"
+  cp -r --no-preserve=ownership extension/dist/. "$pkgdir/usr/lib/localpass/extension/"
+  if [[ -f "$startdir/localpass-firefox.xpi" ]]; then
+    install -Dm644 "$startdir/localpass-firefox.xpi" "$pkgdir/usr/lib/localpass/firefox/localpass-firefox.xpi"
+  fi
+  sed -e 's/{{#if comment}}//; s/{{\/if}}//; s/{{comment}}/Fully local password manager with LAN sync/' \
+      -e 's/{{exec}}/localpass/; s/{{icon}}/localpass/; s/{{categories}}/Utility;/' \
+      app/src-tauri/linux/localpass.desktop > localpass.desktop
+  install -Dm644 localpass.desktop "$pkgdir/usr/share/applications/localpass.desktop"
+  install -Dm644 app/src-tauri/icons/32x32.png "$pkgdir/usr/share/icons/hicolor/32x32/apps/localpass.png"
+  install -Dm644 app/src-tauri/icons/128x128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/localpass.png"
+  install -Dm644 app/src-tauri/icons/128x128@2x.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/localpass.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/localpass/LICENSE"
+}

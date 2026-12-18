@@ -90,8 +90,8 @@ Android 17 and isn't worth the risk for this reflection-heavy stack.
 LocalPass has no updater and never connects to the internet to look for one (by design). Releases are
 published on the [GitHub release page](https://github.com/testapp00001/localpass/releases); Settings has a
 **Releases** link that opens it in your browser. Looking for a new version is up to you. A release is
-six files: the Windows installer (`LocalPass_<version>_x64-setup.exe`), the Fedora RPM
-(`localpass-<version>-1.x86_64.rpm`), the Android APK
+seven files: the Windows installer (`LocalPass_<version>_x64-setup.exe`), the Fedora RPM
+(`localpass-<version>-1.x86_64.rpm`), the Arch package (`localpass-<version>-1-x86_64.pkg.tar.zst`), the Android APK
 (`localpass-<version>-universal-release.apk`, for 64-bit ARM phones and x86_64 emulators), the Chrome and
 Edge extension (`localpass-extension-<version>.zip`), the signed Firefox extension
 (`localpass-firefox-<version>.xpi`) and `SHA256SUMS.txt`. The app and the extension share one
@@ -129,6 +129,15 @@ To update the Firefox extension, install the new `.xpi` the same way as the firs
 after an RPM update it is also at `/usr/lib/localpass/firefox/localpass-firefox.xpi` when the release has a signed add-on.
 To update the extension in Chrome or a Chromium browser, click **Reload** on LocalPass in `chrome://extensions`
 after the RPM update: it was loaded from `/usr/lib/localpass/extension`, which the update has just replaced.
+
+**Arch-based Linux (Arch, CachyOS, ...).** Install the release's package with
+`sudo pacman -U ./localpass-<version>-1-x86_64.pkg.tar.zst` (not signed; check its SHA-256 line first); it includes
+the signed Firefox add-on at `/usr/lib/localpass/firefox/localpass-firefox.xpi` when the release has one. Or build it
+from your checkout with `cd packaging/arch && makepkg -si`: it packages the committed state only (uncommitted changes
+are left out), needs bun on PATH, and includes the Firefox add-on when you put a `localpass-firefox.xpi` beside the
+PKGBUILD. To update, install a newer package the same way; the per-user files stay in the same
+places as on Fedora. `sudo pacman -R localpass` removes only the program files, so turn off Settings → Browser
+extension and start at login first, as on Fedora. KDE Plasma shows the tray icon without extras.
 
 **Android.** Copy the APK to the phone and open it; Android asks once to allow installing from that app.
 To update, install the new APK over the old one. This works because every release is signed with the same
@@ -182,9 +191,9 @@ git push origin main v0.3.0      # the tag starts .github/workflows/release.yml
 ```
 
 The workflow checks the tag against the version files, builds the installer and the extension zip on Windows and
-the Fedora RPM and the signed APK on Linux, has Mozilla sign the Firefox add-on (repository secrets
-`AMO_JWT_ISSUER` and `AMO_JWT_SECRET`; without them the release has no `.xpi`; the RPM job waits for this
-step and puts a signed `.xpi` into the RPM as well), adds `SHA256SUMS.txt` and build attestations, and creates a **draft** release with the
+the Fedora RPM, the Arch package and the signed APK on Linux, has Mozilla sign the Firefox add-on (repository secrets
+`AMO_JWT_ISSUER` and `AMO_JWT_SECRET`; without them the release has no `.xpi`; the RPM and Arch jobs wait for this
+step and put a signed `.xpi` into their packages as well), adds `SHA256SUMS.txt` and build attestations, and creates a **draft** release with the
 changelog section as its notes. Open the draft on GitHub, check the files, then press **Publish**. The Android
 signing key is stored as the secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD` and
 `ANDROID_KEY_ALIAS` of the repository environment `release`; the build fails if the APK is signed with any key

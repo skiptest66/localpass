@@ -3,42 +3,49 @@
     "advisory": "RUSTSEC-2024-0429",
     "package": "glib",
     "version": "0.18.5",
-    "reason": "Tauri/GTK requires glib 0.18. Application code does not use VariantStrIter, but indirect GTK reachability is not ruled out. Runtime unsoundness remains open until the GTK stack upgrades or a maintained backport is validated.",
-    "reviewBy": "2026-12-16"
+    "reason": "Tauri 2.12/GTK 0.18 requires glib 0.18. On 2026-12-18 no crate in the locked build called Variant::array_iter_str (the only constructor of VariantStrIter) outside glib's own tests. The fix is glib 0.22 through Tauri 2.13 (GTK 0.19, webkit2gtk 3), which needs Rust 1.92+ and is a GTK stack upgrade.",
+    "reviewBy": "2027-01-31"
   },
   {
     "advisory": "RUSTSEC-2024-0370",
     "package": "proc-macro-error",
     "version": "1.0.4",
-    "reason": "Build-time macro dependency through the desktop GTK stack. Unmaintained package; no identified runtime entry point. Replace with the upstream stack upgrade.",
-    "reviewBy": "2026-12-16"
+    "reason": "Build-time macro dependency of glib-macros 0.18 in the desktop GTK stack. Unmaintained package; no identified runtime entry point. Removed by the Tauri 2.13 / GTK 0.19 upgrade.",
+    "reviewBy": "2027-01-31"
   },
   {
     "advisory": "RUSTSEC-2026-0371",
     "package": "zbus_names",
     "version": "4.3.4",
-    "reason": "Linux Secret Service keyring transitively uses these D-Bus name types. Maintenance advisory, not an identified vulnerability; follow secret-service migration to zbus 6.",
-    "reviewBy": "2026-12-16"
+    "reason": "zbus 5 uses these D-Bus name types for the Linux Secret Service keyring, ashpd and two Tauri plugins. Maintenance advisory, not an identified vulnerability; secret-service 6 (zbus 6) is a major upgrade.",
+    "reviewBy": "2027-01-31"
   },
   {
     "advisory": "RUSTSEC-2026-0370",
     "package": "zvariant",
     "version": "5.15.0",
-    "reason": "Linux Secret Service uses this D-Bus wire format at runtime. Maintenance advisory, not an identified vulnerability; follow secret-service migration to zbus 6.",
-    "reviewBy": "2026-12-16"
+    "reason": "zbus 5 uses this D-Bus wire format at runtime for the Linux Secret Service keyring, ashpd and two Tauri plugins. Maintenance advisory, not an identified vulnerability; secret-service 6 (zbus 6) is a major upgrade.",
+    "reviewBy": "2027-01-31"
   },
   {
     "advisory": "RUSTSEC-2026-0372",
     "package": "zvariant_derive",
     "version": "5.15.0",
-    "reason": "Build-time derivation for the Linux D-Bus stack. Maintenance advisory, not an identified runtime flaw; follow secret-service migration to zbus 6.",
-    "reviewBy": "2026-12-16"
+    "reason": "Build-time derivation for the zbus 5 Linux D-Bus stack. Maintenance advisory, not an identified runtime flaw; secret-service 6 (zbus 6) is a major upgrade.",
+    "reviewBy": "2027-01-31"
   },
   {
     "advisory": "RUSTSEC-2026-0543",
     "package": "chrono",
     "version": "0.4.45",
-    "reason": "KeePass import uses Chrono for timestamp parsing, and zxcvbn uses it to recognize dates in password-strength estimates. The lockfile also records it through serde_with. RustSec reports that Chrono is unmaintained and lists no patched release. Recheck the upstream dependency paths before replacing Chrono.",
-    "reviewBy": "2026-12-16"
+    "reason": "KeePass import (vendored keepass 0.15.2) uses Chrono for timestamp parsing, and zxcvbn 3.1.1 uses it to recognize dates in password-strength estimates. RustSec lists no patched release. zxcvbn 3.1.2 replaces Chrono with time, but keepass (also 0.18.9) still needs Chrono.",
+    "reviewBy": "2027-01-31"
+  },
+  {
+    "advisory": "RUSTSEC-2026-0620",
+    "package": "curve25519-dalek",
+    "version": "4.1.3",
+    "reason": "Only spake2 0.4.0 (pairing) still uses curve25519-dalek 4. The affected AVX-512 backend is compiled in 4.1.3 only on a nightly compiler, and the toolchain is pinned to stable. spake2 has no stable release on curve25519-dalek 5 (0.5.0-pre.0 only).",
+    "reviewBy": "2027-01-31"
   }
 ]

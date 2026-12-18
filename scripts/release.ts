@@ -22,6 +22,7 @@ const files = [
   { path: "app/src-tauri/tauri.conf.json", pattern: /(\n  "version": ")[^"]+(")/ },
   { path: "extension/package.json", pattern: /(\n  "version": ")[^"]+(")/ },
   { path: "extension/manifest.json", pattern: /(\n  "version": ")[^"]+(")/ },
+  { path: "packaging/arch/PKGBUILD", pattern: /(\npkgver=)[^\n]+(\n)/ },
 ];
 
 function read(path: string): string {
@@ -30,7 +31,7 @@ function read(path: string): string {
 
 function currentVersion(file: { path: string; pattern: RegExp }): string | undefined {
   const m = read(file.path).match(file.pattern);
-  return m ? read(file.path).slice(m.index! + m[1].length).match(/^[^"]+/)![0] : undefined;
+  return m ? read(file.path).slice(m.index! + m[1].length).match(/^[^"\n]+/)![0] : undefined;
 }
 
 function run(cmd: string, args: string[], capture = false): string {
@@ -76,6 +77,8 @@ for (const f of files) {
   if (!f.pattern.test(text)) fail(`could not find the version in ${f.path}`);
   writeFileSync(join(repo, f.path), text.replace(f.pattern, `$1${version}$2`));
 }
+// A new version starts again at package release 1.
+writeFileSync(join(repo, "packaging/arch/PKGBUILD"), read("packaging/arch/PKGBUILD").replace(/\npkgrel=\d+\n/, "\npkgrel=1\n"));
 // Cargo.lock lists every workspace crate with the version. Only workspace members are touched.
 run("cargo", ["update", "--workspace"]);
 run("bun", ["scripts/release.ts", "--check", version]);
