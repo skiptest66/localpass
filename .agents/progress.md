@@ -8,13 +8,15 @@ Done this session:
 - `release.ts 0.4.1` (1a715f8), tag v0.4.1 pushed; release run 50244618000 FAILED at Mozilla signing (AMO 403),
   RPM/Arch skipped, so NO v0.4.1 release exists. Repo is now github.com/skiptest66/localpass (origin updated).
 - Firefox dropped from release and CI, code kept, docs say unmaintained (760db42 on branch `0.4.1`; draft PR #9).
-In progress: draft PR #9 (`0.4.1` -> main); CI was still running at wrap.
-Next step: `gh pr checks 9 --repo skiptest66/localpass`; if green, wait for the owner's next fix or release request.
+Release work: CLOSED 2026-12-18 (owner). 0.4.1 is still in development: more work goes into it before any release.
+Do not prepare, tag or chase a release until the owner asks again.
+Open: draft PR #9 (`0.4.1` -> main) stays a draft collecting the 0.4.1 work.
+Next step: wait for the owner's next 0.4.1 task.
 Rules from the owner:
 - Every fix goes on branch `0.4.1`. Tag/release ONLY when the owner asks. Releasing as 0.4.1 means deleting the
   pushed v0.4.1 tag (points at 1a715f8) and re-tagging the new commit: confirm with the owner first.
 - Firefox is unmaintained (.agents/decisions/0001-firefox-unmaintained.md).
-Waiting on: owner (release request); owner may delete the unused AMO_JWT_* repo secrets.
+Waiting on: owner (next 0.4.1 task); owner may delete the unused AMO_JWT_* repo secrets.
 Not yet run anywhere on GitHub: the release `arch` job (first real run is the next tag push).
 Local install package (Brave Origin fix, v0.4.0 version string):
   /tmp/claude-1000/s/358905814259/scratchpad/pkg-local/localpass-0.4.0-2-x86_64.pkg.tar.zst (owner runs `sudo pacman -U`).
