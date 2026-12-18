@@ -3,7 +3,7 @@
 # have it on PATH (e.g. ~/.bun/bin) before running makepkg. To include the signed Firefox add-on, put it
 # beside this file as localpass-firefox.xpi (the release workflow does that when it has one).
 pkgname=localpass
-pkgver=0.4.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc='Fully local password manager with LAN sync'
 arch=(x86_64)

@@ -2,6 +2,29 @@
 
 All notable changes to LocalPass. Generated from commit messages (Conventional Commits) by git-cliff.
 
+## 0.4.1 - 2026-12-18
+
+### Added
+- **linux:** Register the browser helper with Brave Origin
+
+
+### Maintenance
+- **e2e:** Run the Chromium end-to-end checks against Brave Origin
+- **arch:** Add a PKGBUILD for Arch-based Linux
+- Add scripts/verify, agent notes and the CachyOS plan
+- **release:** Build the Arch package on every release tag
+
+
+### Other
+- Merge pull request #8 from skiptest66/cachyos-brave-origin
+
+CachyOS / Arch support, Brave Origin and an Arch release package
+
+
+### Security
+- Update serde_json, snow and curve25519-dalek; review advisory exceptions
+
+
 ## 0.4.0 - 2026-11-28
 
 ### Added
