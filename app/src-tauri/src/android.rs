@@ -59,11 +59,10 @@ pub fn open_engine(dir: &std::path::Path, secret: Key32) -> Result<Engine, Strin
         return Ok(engine.clone());
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let engine = Engine::open(
-        EngineConfig::new(dir, "android"),
-        Arc::new(ProvidedSecret(secret)),
-    )
-    .map_err(|e| e.to_string())?;
+    let mut config = EngineConfig::new(dir, "android");
+    config.boot_id = crate::boot_id();
+    let engine =
+        Engine::open(config, Arc::new(ProvidedSecret(secret))).map_err(|e| e.to_string())?;
     let _ = ENGINE.set(engine.clone());
     Ok(engine)
 }
@@ -150,6 +149,10 @@ pub extern "system" fn Java_app_localpass_NativeBridge_onScreenOff(
         return;
     };
     std::thread::spawn(move || {
+        // The screen going off is the phone's OS lock ("Require master password after OS lock").
+        if let Err(e) = engine.note_os_lock() {
+            tracing::warn!(error = %e, "could not record the screen lock for the unlock policy");
+        }
         let unlocked = engine.status() == lp_engine::VaultStatus::Unlocked;
         let event = crate::autolock::SessionEvent::Locked;
         if crate::autolock::lock_for(event, unlocked, 0, Duration::ZERO) {

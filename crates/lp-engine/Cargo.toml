@@ -35,6 +35,8 @@ secret-service = { workspace = true, optional = true }
 
 [dev-dependencies]
 lp-core = { workspace = true, features = ["test-utils"] }
+# The integration tests use the test-only calls behind this crate's own `test-utils`.
+lp-engine = { path = ".", features = ["test-utils"] }
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

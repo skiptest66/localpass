@@ -50,7 +50,15 @@ internal class Unlocker(private val activity: AppCompatActivity, private val io:
                     } else {
                         null
                     }
-                    main.execute { if (blob != null) withFingerprint(blob, onDone) else withPassword(null, onDone) }
+                    // Why fingerprint unlock is not offered now (the engine's unlock policy, issue #4).
+                    val note = when (reply.obj().optString("passwordReason")) {
+                        "boot" -> "Enter your master password: the phone restarted."
+                        "osLock" -> "Enter your master password: the screen was locked."
+                        "manual" -> "Enter your master password: you locked with a password requirement."
+                        "appRestart" -> "Enter your master password: LocalPass was restarted."
+                        else -> null
+                    }
+                    main.execute { if (blob != null) withFingerprint(blob, onDone) else withPassword(note, onDone) }
                 }
             }
         }

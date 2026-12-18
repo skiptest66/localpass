@@ -9,8 +9,8 @@ use std::time::Duration;
 use lp_core::crypto::{KdfParams, sha256};
 use lp_core::passkey::PasskeyPublic;
 use lp_engine::{
-    Engine, EngineConfig, FileSecretStore, ItemInput, ItemQuery, PasskeyAssertRequest,
-    PasskeyCreateRequest,
+    Engine, EngineConfig, FileSecretStore, GrantPurpose, ItemInput, ItemQuery,
+    PasskeyAssertRequest, PasskeyCreateRequest,
 };
 use lp_sync::service::SyncConfig;
 
@@ -87,7 +87,13 @@ fn vault_with_passkeys() -> (tempfile::TempDir, Engine, lp_engine::PasskeyCreate
 fn an_encrypted_backup_restores_passkeys_that_still_sign() {
     let (_dir, a, created) = vault_with_passkeys();
     let public = PasskeyPublic::from_cose(&created.public_key).unwrap();
-    let blob = a.export_backup("backup password").unwrap();
+    let blob = a
+        .export_backup(
+            a.confirm_password("test master pw", GrantPurpose::ExportBackup)
+                .unwrap(),
+            "backup password",
+        )
+        .unwrap();
 
     let dir_b = tempfile::tempdir().unwrap();
     let b = unlocked(dir_b.path());
@@ -131,15 +137,19 @@ fn an_encrypted_backup_restores_passkeys_that_still_sign() {
 /// The JSON a version 1 backup (0.3.0 and earlier) carried: the Bitwarden-compatible export of the
 /// live items, passkeys as custom fields. A legacy backup must authenticate before they are read.
 fn backup_json(e: &Engine) -> serde_json::Value {
-    let items = e.export_items(true).unwrap();
-    serde_json::from_str(&lp_import::bitwarden::to_json(&items)).unwrap()
+    serde_json::from_str(&e.legacy_backup_json_for_tests().unwrap()).unwrap()
 }
 
 #[test]
 fn the_plain_export_leaves_passkeys_out_and_says_how_many() {
     let (_dir, a, _created) = vault_with_passkeys();
     create(&a, "other.example", "bob", b"handle-2");
-    let json = a.export_json().unwrap();
+    let json = a
+        .export_json(
+            a.confirm_password("test master pw", GrantPurpose::ExportJson)
+                .unwrap(),
+        )
+        .unwrap();
     // No private key, and nothing that looks like a passkey, in a file anyone can read.
     assert!(!json.contains("passkey."), "{json}");
     assert!(!json.contains(&private_key_of(&backup_json(&a), "example.com")));
@@ -193,7 +203,13 @@ fn a_trashed_passkey_comes_back_in_the_trash() {
 
     let dir_b = tempfile::tempdir().unwrap();
     let b = unlocked(dir_b.path());
-    let blob = a.export_backup("backup password").unwrap();
+    let blob = a
+        .export_backup(
+            a.confirm_password("test master pw", GrantPurpose::ExportBackup)
+                .unwrap(),
+            "backup password",
+        )
+        .unwrap();
     let report = b
         .import_file(&blob, Some("backup password"), None, true)
         .unwrap();
@@ -274,7 +290,13 @@ fn plain_json_cannot_restore_reserved_passkeys() {
 #[test]
 fn the_passkey_named_in_the_replace_question_is_the_one_that_is_replaced() {
     let (_dir, a, _created) = vault_with_passkeys();
-    let blob = a.export_backup("backup password").unwrap();
+    let blob = a
+        .export_backup(
+            a.confirm_password("test master pw", GrantPurpose::ExportBackup)
+                .unwrap(),
+            "backup password",
+        )
+        .unwrap();
 
     // A vault with its own passkey for the same site and account (a different credential).
     let dir_b = tempfile::tempdir().unwrap();

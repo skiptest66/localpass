@@ -249,7 +249,8 @@ picker without filling. Clicking outside a save offer or a passkey request close
 that tab's LocalPass toolbar icon. Click the icon to see the pending request. Save offers can wait for up to
 10 minutes, including while a newer request uses the panel. A passkey request can wait for up to two minutes
 and ends if its page leaves or withdraws it. Use Esc, **Not now** or **Cancel** to dismiss a request. If Unlock moves the focus
-to the app, the panel opens again by itself when you are back in that tab. The panel shows the site the browser
+to the app, the panel opens again by itself when you are back in that tab. The app's unlock screen names the waiting
+browser and has **Cancel** (also Esc, or closing the window), which ends the browser's request and keeps the vault locked. The panel shows the site the browser
 reported, never the password. When a page caused the panel to open (the badge, a save offer, a passkey request), its
 rows and buttons do nothing for a moment after it appears or regains focus, so a key you were already pressing cannot
 choose for you; when you open it yourself (the toolbar icon or the shortcut), they act at once, except the first
@@ -453,6 +454,34 @@ notification.
   0.3.0 and earlier still restore, but they only ever held the current values
   of the items outside the trash, so that history cannot be reconstructed from
   them.
+- Exporting (plain JSON or encrypted backup), approving a new device that joins
+  the vault, and turning on quick unlock (Windows Hello, fingerprint or face)
+  always ask for the master password again, even when you unlocked with Windows
+  Hello or biometrics. The check covers that one action; locking or replacing
+  the vault in between voids it. A backup still has its own, separate backup
+  password.
+- Quick unlock never fully replaces the master password. After every restart of
+  the device the first unlock needs the master password; on Windows a new
+  sign-in counts too (so a Fast Startup "Shut down" does as well). Settings →
+  Security can also require it after every OS lock or sleep (on a phone: whenever
+  the screen goes off). LocalPass cannot see a lock while it is not running, so
+  with this setting on every start of LocalPass also asks for the password once.
+  **Lock and require password** (next to Lock, and in the tray menu) locks and
+  makes the next unlock password-only. These rules also apply to unlocks asked
+  for by the browser extension and the Windows passkey provider, and they
+  survive quitting LocalPass. Turning either setting off asks for the master
+  password. They are kept in LocalPass's data folder: someone signed in to your
+  OS account who can edit that folder could clear them and use quick unlock
+  (they could also record your keystrokes). **Quick unlock only after a password
+  unlock in this app run** does not depend on the disk and resists that, but
+  asks for the master password after every start of LocalPass, which on Android
+  happens often because the system stops apps in the background.
+- In a current-format vault the Devices screen cannot remove a device. An old
+  entry (for example from a device that deleted its vault and joined again;
+  entries with the same name are marked "older" and "newer") can be hidden from
+  the list on this device only (**Hide from list**). Hiding does not take away
+  its access: that identity can still sync until you replace the vault
+  (Settings → Vault recovery), after which the devices you keep pair again.
 - LocalPass creates exports, backups and device-key files with permissions for
   the current user. Choose a destination on a filesystem that supports private
   permissions. Use its direct path if the selected path contains a symbolic link

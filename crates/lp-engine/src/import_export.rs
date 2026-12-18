@@ -18,7 +18,7 @@ use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::items::{self, CardFields, CustomFieldData, ItemInput};
-use crate::{Engine, EngineError, Result, backup, meta};
+use crate::{Engine, EngineError, GrantPurpose, PasswordGrant, Result, backup, meta};
 
 /// Read an import without allocating an arbitrarily large buffer, including if the file grows.
 pub fn read_import_file(path: impl AsRef<Path>) -> Result<Zeroizing<Vec<u8>>> {
@@ -550,7 +550,7 @@ impl Engine {
 
     /// All live (non-trashed) items in a portable form. Passkeys come with their private key only when
     /// `with_passkeys` is set, which only the encrypted backup does.
-    pub fn export_items(&self, with_passkeys: bool) -> Result<Vec<ImportItem>> {
+    pub(crate) fn export_items(&self, with_passkeys: bool) -> Result<Vec<ImportItem>> {
         self.with_session(|s, _| {
             Ok(s.state
                 .items
@@ -604,11 +604,24 @@ impl Engine {
     /// Unencrypted Bitwarden-compatible JSON. Treat the result as a secret. Passkeys are left out: a
     /// passkey's private key never goes into a plain file and no other manager could use it. Only the
     /// encrypted backup carries them; [`Engine::passkeys_left_out_of_plain_export`] says how many.
-    pub fn export_json(&self) -> Result<String> {
+    /// Needs a [`GrantPurpose::ExportJson`] grant from this session.
+    pub fn export_json(&self, grant: PasswordGrant) -> Result<String> {
+        self.check_grant(&grant, GrantPurpose::ExportJson)?;
         let mut items = self.export_items(false)?;
-        let json = lp_import::bitwarden::to_json(&items);
+        let mut json = Zeroizing::new(lp_import::bitwarden::to_json(&items));
         items.iter_mut().for_each(Zeroize::zeroize);
-        Ok(json)
+        // A lock that landed meanwhile still stops the file.
+        self.check_grant(&grant, GrantPurpose::ExportJson)?;
+        Ok(std::mem::take(&mut *json))
+    }
+
+    /// Tests only: the JSON a version 1 backup (0.3.0 and earlier) carried, passkeys with their
+    /// private keys as custom fields. No release build has it: it reads the vault with no
+    /// master password check, and only the integration tests need to build such old files.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn legacy_backup_json_for_tests(&self) -> Result<String> {
+        Ok(lp_import::bitwarden::to_json(&self.export_items(true)?))
     }
 
     /// How many live passkeys [`Engine::export_json`] leaves out.
@@ -624,17 +637,22 @@ impl Engine {
 
     /// Encrypted backup (version 2: a lossless [`VaultSnapshot`]) that can be restored with
     /// [`Engine::import_file`]. It is the only export that carries passkeys. Also available for a
-    /// migration-required vault.
-    pub fn export_backup(&self, password: &str) -> Result<Vec<u8>> {
+    /// migration-required vault. `password` is the backup file's own password; the vault's
+    /// master password is checked separately: needs a [`GrantPurpose::ExportBackup`] grant.
+    pub fn export_backup(&self, grant: PasswordGrant, password: &str) -> Result<Vec<u8>> {
         if password.chars().count() < 8 {
             return Err(EngineError::Invalid(
                 "backup password must be at least 8 characters".into(),
             ));
         }
+        self.check_grant(&grant, GrantPurpose::ExportBackup)?;
         let snapshot = self.snapshot()?;
         let plain = snapshot.encode()?;
         drop(snapshot);
-        backup::seal_snapshot(&plain, password, self.inner.config.kdf)
+        let sealed = backup::seal_snapshot(&plain, password, self.inner.config.kdf)?;
+        // A lock that landed meanwhile still stops the file.
+        self.check_grant(&grant, GrantPurpose::ExportBackup)?;
+        Ok(sealed)
     }
 }
 

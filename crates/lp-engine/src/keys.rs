@@ -27,6 +27,11 @@ pub mod meta {
     pub const HLC_LAST: &str = "hlc.last";
     /// Format 2: this device's Lamport clock (big-endian `u64`), written before each local op.
     pub const CLOCK_LAMPORT: &str = "clock.lamport";
+    /// When quick unlock may be used (`unlock_policy.rs`): this device only, never synced.
+    pub const UNLOCK_POLICY: &str = "unlock.policy";
+    /// Device ids (hex) hidden from this device's device list (CBOR list): display only,
+    /// this device only, never synced.
+    pub const DEVICES_HIDDEN: &str = "devices.hidden";
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]

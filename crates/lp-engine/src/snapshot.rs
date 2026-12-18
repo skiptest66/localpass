@@ -160,7 +160,7 @@ pub(crate) fn capture(s: &Unlocked, replica: &Replica) -> Result<VaultSnapshot> 
 impl Engine {
     /// The unlocked vault's whole state as a lossless snapshot. Works for a current vault and
     /// for a migration-required (legacy) one; an unsupported vault is never unlocked.
-    pub fn snapshot(&self) -> Result<VaultSnapshot> {
+    pub(crate) fn snapshot(&self) -> Result<VaultSnapshot> {
         let ctx = self.ctx()?;
         ctx.format.check_readable()?;
         self.with_ctx_session(&ctx, |s, ctx| capture(s, &ctx.replica))

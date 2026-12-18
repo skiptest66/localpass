@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Ban, Laptop, Monitor, Plus, RefreshCw, Smartphone, Wifi, WifiOff } from "lucide-react";
+import { Ban, Eye, EyeOff, Laptop, Monitor, Plus, RefreshCw, Smartphone, Wifi, WifiOff } from "lucide-react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type DeviceInfo, type InviteInfo, type SyncStatus } from "../lib/api";
 import { platformLabel, timeAgo } from "../lib/format";
@@ -22,6 +22,8 @@ export function Devices({ onOpenRecovery }: { onOpenRecovery: () => void }) {
   const [peerAddr, setPeerAddr] = useState("");
   const [peerBusy, setPeerBusy] = useState(false);
   const [inviting, setInviting] = useState(false);
+  const [hiding, setHiding] = useState<DeviceInfo | null>(null);
+  const [showHidden, setShowHidden] = useState(false);
 
   const reload = useCallback(() => {
     api.devices().then(setDevices).catch(() => {});
@@ -34,7 +36,10 @@ export function Devices({ onOpenRecovery }: { onOpenRecovery: () => void }) {
     const onChange = () => reload();
     window.addEventListener("lp-vault-changed", onChange);
     window.addEventListener("lp-sync", onChange);
-    const onPaired = () => setInvite(null);
+    const onPaired = () => {
+      setInvite(null);
+      reload();
+    };
     window.addEventListener("lp-paired", onPaired);
     return () => {
       clearInterval(t);
@@ -89,6 +94,17 @@ export function Devices({ onOpenRecovery }: { onOpenRecovery: () => void }) {
     }
   };
 
+  const setHidden = async (d: DeviceInfo, hide: boolean) => {
+    try {
+      await (hide ? api.hideDevice(d.id) : api.unhideDevice(d.id));
+      toast(hide ? `${d.name} hidden on this device` : `${d.name} shown again`);
+      setHiding(null);
+      reload();
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  };
+
   const addPeer = async () => {
     setPeerBusy(true);
     try {
@@ -104,6 +120,8 @@ export function Devices({ onOpenRecovery }: { onOpenRecovery: () => void }) {
   };
 
   const others = devices.filter((d) => !d.thisDevice);
+  const hiddenCount = devices.filter((d) => d.hidden).length;
+  const listed = devices.filter((d) => showHidden || !d.hidden);
   return (
     <div className="mx-auto max-w-3xl space-y-6 p-4 sm:p-6">
       <div className="flex flex-wrap items-center gap-2">
@@ -118,7 +136,7 @@ export function Devices({ onOpenRecovery }: { onOpenRecovery: () => void }) {
       <ErrorText>{inviteError}</ErrorText>
 
       <Card className="divide-y divide-slate-100 p-0 dark:divide-slate-800">
-        {devices.map((d) => (
+        {listed.map((d) => (
           <div key={d.id} className="flex items-center gap-3 px-4 py-3">
             <div className="relative flex size-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
               <DeviceIcon platform={d.platform} />
@@ -129,7 +147,9 @@ export function Devices({ onOpenRecovery }: { onOpenRecovery: () => void }) {
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="truncate font-medium">{d.name}</span>
+                {d.sameNameNote && <Badge>{d.sameNameNote}</Badge>}
                 {d.thisDevice && <Badge tone="indigo">This device</Badge>}
+                {d.hidden && <Badge>Hidden</Badge>}
                 {d.status === "revoked" && <Badge tone="rose">Removed</Badge>}
                 {d.status === "pending" && <Badge tone="amber">Needs approval</Badge>}
               </div>
@@ -139,6 +159,7 @@ export function Devices({ onOpenRecovery }: { onOpenRecovery: () => void }) {
                 {!d.thisDevice && d.lastError && d.status === "active" && !d.online && <> · last attempt failed</>}
                 {" · "}
                 <span className="font-mono">{d.fingerprint}</span>
+                {d.sameNameNote && <> · added {new Date(d.addedMs).toLocaleDateString()}</>}
               </div>
             </div>
             {d.removable && (
@@ -146,9 +167,25 @@ export function Devices({ onOpenRecovery }: { onOpenRecovery: () => void }) {
                 <Ban className="size-4" /> Remove
               </Button>
             )}
+            {!d.thisDevice && !d.removable && !d.hidden && (
+              <Button variant="ghost" onClick={() => setHiding(d)}>
+                <EyeOff className="size-4" /> Hide from list
+              </Button>
+            )}
+            {d.hidden && (
+              <Button variant="ghost" onClick={() => setHidden(d, false)}>
+                <Eye className="size-4" /> Unhide
+              </Button>
+            )}
           </div>
         ))}
       </Card>
+
+      {hiddenCount > 0 && (
+        <button type="button" className="text-sm text-indigo-600 underline hover:text-indigo-500 dark:text-indigo-400" onClick={() => setShowHidden((v) => !v)}>
+          {showHidden ? "Don't show hidden devices" : `Show hidden devices (${hiddenCount})`}
+        </button>
+      )}
 
       {others.some((d) => d.status === "active" && !d.removable) && (
         <p className="text-sm text-slate-500 dark:text-slate-400">
@@ -195,6 +232,41 @@ export function Devices({ onOpenRecovery }: { onOpenRecovery: () => void }) {
           <p className="text-sm text-slate-500">Sync isn't running.</p>
         )}
       </Card>
+
+      <Modal
+        open={!!hiding}
+        onClose={() => setHiding(null)}
+        title="Hide device"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setHiding(null)}>
+              Cancel
+            </Button>
+            <Button variant="primary" onClick={() => hiding && setHidden(hiding, true)}>
+              Hide
+            </Button>
+          </>
+        }
+      >
+        {hiding && (
+          <div className="space-y-3 text-sm">
+            <p>
+              Hide “{hiding.name}” <span className="font-mono">{hiding.fingerprint}</span> from this list?
+            </p>
+            <p className="text-slate-600 dark:text-slate-400">This only hides it on this device. The old device identity can still sync until the vault is replaced.</p>
+            <button
+              type="button"
+              className="text-indigo-600 underline hover:text-indigo-500 dark:text-indigo-400"
+              onClick={() => {
+                setHiding(null);
+                onOpenRecovery();
+              }}
+            >
+              Replace the vault…
+            </button>
+          </div>
+        )}
+      </Modal>
 
       <Modal open={!!invite} onClose={closeInvite} title="Add a device">
         {invite && <InviteBody invite={invite} />}

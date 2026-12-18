@@ -278,7 +278,14 @@ async fn a_v2_backup_restores_everything_losslessly() {
     let bytes = source.encode().unwrap();
     assert_eq!(VaultSnapshot::decode(&bytes).unwrap(), source);
 
-    let backup = phone.export_backup(BACKUP_PW).unwrap();
+    let backup = phone
+        .export_backup(
+            phone
+                .confirm_password(PW, GrantPurpose::ExportBackup)
+                .unwrap(),
+            BACKUP_PW,
+        )
+        .unwrap();
     assert_eq!(backup[8], backup::VERSION_SNAPSHOT);
     let restored = fresh(fd.path());
     let report = restored
@@ -342,7 +349,14 @@ async fn source_devices_are_provenance_and_never_members() {
     let restored = fresh(fd.path());
     restored
         .import_file(
-            &phone.export_backup(BACKUP_PW).unwrap(),
+            &phone
+                .export_backup(
+                    phone
+                        .confirm_password(PW, GrantPurpose::ExportBackup)
+                        .unwrap(),
+                    BACKUP_PW,
+                )
+                .unwrap(),
             Some(BACKUP_PW),
             None,
             false,
@@ -447,7 +461,14 @@ fn a_legacy_vault_snapshot_keeps_a_future_dated_selected_value() {
     assert_eq!(source.review.future_dated.len(), 1);
     assert!(source.review.future_dated[0].current);
     assert_eq!(source.review.future_dated[0].field, "password");
-    let backup = legacy.export_backup(BACKUP_PW).unwrap();
+    let backup = legacy
+        .export_backup(
+            legacy
+                .confirm_password(PW, GrantPurpose::ExportBackup)
+                .unwrap(),
+            BACKUP_PW,
+        )
+        .unwrap();
     assert_eq!(
         op_count(&legacy),
         before,
@@ -487,7 +508,14 @@ fn a_restored_passkey_signs_for_the_original_public_key() {
     let restored = fresh(fd.path());
     restored
         .import_file(
-            &phone.export_backup(BACKUP_PW).unwrap(),
+            &phone
+                .export_backup(
+                    phone
+                        .confirm_password("fresh master pw", GrantPurpose::ExportBackup)
+                        .unwrap(),
+                    BACKUP_PW,
+                )
+                .unwrap(),
             Some(BACKUP_PW),
             None,
             false,
@@ -542,7 +570,14 @@ fn restoring_again_skips_existing_ids_and_never_brings_back_purged_items() {
     let a = phone.save_item(&login("A", "a-pw")).unwrap();
     let b = phone.save_item(&login("B", "b-pw")).unwrap();
     let folder = phone.save_folder(None, "Work").unwrap();
-    let first = phone.export_backup(BACKUP_PW).unwrap();
+    let first = phone
+        .export_backup(
+            phone
+                .confirm_password("fresh master pw", GrantPurpose::ExportBackup)
+                .unwrap(),
+            BACKUP_PW,
+        )
+        .unwrap();
 
     let restored = fresh(fd.path());
     restored
@@ -584,7 +619,14 @@ fn restoring_again_skips_existing_ids_and_never_brings_back_purged_items() {
     let c = phone.save_item(&login("C", "c-pw")).unwrap();
     let report = restored
         .import_file(
-            &phone.export_backup(BACKUP_PW).unwrap(),
+            &phone
+                .export_backup(
+                    phone
+                        .confirm_password("fresh master pw", GrantPurpose::ExportBackup)
+                        .unwrap(),
+                    BACKUP_PW,
+                )
+                .unwrap(),
             Some(BACKUP_PW),
             None,
             true,
@@ -664,7 +706,14 @@ async fn a_restore_is_refused_where_the_vault_takes_no_changes() {
     let (ld, pd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let phone = fresh(pd.path());
     phone.save_item(&login("A", "a-pw")).unwrap();
-    let backup = phone.export_backup(BACKUP_PW).unwrap();
+    let backup = phone
+        .export_backup(
+            phone
+                .confirm_password("fresh master pw", GrantPurpose::ExportBackup)
+                .unwrap(),
+            BACKUP_PW,
+        )
+        .unwrap();
     let snapshot = phone.snapshot().unwrap();
     {
         let legacy = open(ld.path(), LEGACY_VAULT_FORMAT);

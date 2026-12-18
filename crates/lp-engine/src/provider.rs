@@ -75,6 +75,7 @@ fn code(e: &EngineError) -> &'static str {
         EngineError::Locked => "locked",
         EngineError::NoVault => "noVault",
         EngineError::WrongPassword => "wrongPassword",
+        EngineError::PasswordRequired => "passwordRequired",
         EngineError::NotFound(_) => "notFound",
         EngineError::Invalid(_) | EngineError::Core(_) => "invalid",
         // No new wire code before the coordinated protocol upgrade: Kotlin already handles
@@ -108,7 +109,13 @@ fn run(engine: &Engine, call: Call) -> Result<Value> {
     match call {
         Call::Status => Ok(json!({
             "status": status_name(engine.status()),
-            "quickUnlock": engine.quick_unlock_enabled(),
+            // Offer biometrics only when they may be used now; else the password form.
+            "quickUnlock": engine.quick_unlock_allowed_now(),
+            // Only when quick unlock is set up: otherwise the password is the only way anyway.
+            "passwordReason": engine
+                .quick_unlock_enabled()
+                .then(|| engine.password_reason())
+                .flatten(),
         })),
         Call::UnlockPassword { password } => {
             engine.unlock(&password)?;
