@@ -32,10 +32,7 @@ Done (2026-12-13), all checked by the main session:
   hidden again afterwards (restore=Hide), an open one left alone. So prompt_window.rs needs no KWin change. The terminal
   summary of assisted.ts was not saved (it only prints).
 
-Open questions for the user (asked 2026-12-13, not answered yet):
-1. Commit this work on a new branch? (nothing committed so far)
-2. Package: keep from-source PKGBUILD, add a quick `-bin` one from the release RPM (its libs all exist here), or both?
-   And how should the package get the Brave Origin fix: a new release tag, or a PKGBUILD variant that builds the local checkout?
+(The 2026-12-13 open questions are answered: committed, PKGBUILD builds the local checkout, release has an `arch` job.)
 
 User's manual checks (needs a person):
 1. Dev app by eye: window, create/unlock vault (use profile dev), tray menu Open/Quit, close-to-tray.
@@ -57,4 +54,16 @@ Verify: scripts/verify
   (ldd clean, contains Brave-Origin, signed XPI d101abb5...). User installs it with `sudo pacman -U`.
 - Not yet run on GitHub: the `arch` job (setup-bun, checkout, download-artifact inside the Arch container). The first tag push will tell.
 - Local makepkg keeps a bare mirror in packaging/arch/localpass/ (git-ignored); delete it after switching branches.
-Open: push the branch / open a PR / release v0.4.1 (user decides).
+(Done 2026-12-18, see below.)
+
+## 2026-12-18
+- Advisory review (expired 2026-12-16): lockfile fixes for serde_json 1.0.157, snow 0.10.3, curve25519-dalek 5.1.0 and
+  five yanked crates; the six exceptions renewed to 2027-01-31; new exception curve25519-dalek 4.1.3 (spake2 only, AVX-512
+  code is nightly-only, toolchain is stable). Commit 5072dde.
+- PR #8 merged into main (repo is now skiptest66/localpass; origin updated). `bun scripts/release.ts 0.4.1` -> 1a715f8,
+  tag v0.4.1 pushed. Release run 50244618000 FAILED at "Sign with Mozilla" (AMO 403: accept the new distribution
+  agreement); RPM and Arch jobs were skipped, so NO v0.4.1 release exists. The tag v0.4.1 still points at 1a715f8.
+- Owner decision: Firefox is unmaintained (not built, released or CI-tested; code kept). Branch `0.4.1` removes the
+  `firefox` release job, XPI steps, the CI Firefox e2e and the PKGBUILD's XPI, and adds "unmaintained" notes.
+- Owner rule: every fix goes on branch `0.4.1`; release only when the owner asks. Releasing as 0.4.1 then needs the
+  v0.4.1 tag moved (delete + re-tag on GitHub): ask first. The `arch` job has still never run on GitHub.

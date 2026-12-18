@@ -90,11 +90,11 @@ Android 17 and isn't worth the risk for this reflection-heavy stack.
 LocalPass has no updater and never connects to the internet to look for one (by design). Releases are
 published on the [GitHub release page](https://github.com/testapp00001/localpass/releases); Settings has a
 **Releases** link that opens it in your browser. Looking for a new version is up to you. A release is
-seven files: the Windows installer (`LocalPass_<version>_x64-setup.exe`), the Fedora RPM
+six files: the Windows installer (`LocalPass_<version>_x64-setup.exe`), the Fedora RPM
 (`localpass-<version>-1.x86_64.rpm`), the Arch package (`localpass-<version>-1-x86_64.pkg.tar.zst`), the Android APK
 (`localpass-<version>-universal-release.apk`, for 64-bit ARM phones and x86_64 emulators), the Chrome and
-Edge extension (`localpass-extension-<version>.zip`), the signed Firefox extension
-(`localpass-firefox-<version>.xpi`) and `SHA256SUMS.txt`. The app and the extension share one
+Edge extension (`localpass-extension-<version>.zip`) and `SHA256SUMS.txt` (from 0.4.1 on there is no Firefox
+extension, see "Firefox on Fedora Linux"). The app and the extension share one
 version number; update both together. Download the files (or copy them to each device by USB stick or shared
 folder) and check them first:
 
@@ -125,17 +125,13 @@ the tray icon only with the extension *AppIndicator and KStatusNotifierItem Supp
 `sudo dnf remove localpass` removes only the program files and those per-user files stay, so before removing
 it turn off Settings → Browser extension and start at login, and delete the data folder yourself if you want
 the vault gone from that computer. Look at the folder before deleting it: it is the only copy on that device.
-To update the Firefox extension, install the new `.xpi` the same way as the first one (see "Firefox on Fedora Linux");
-after an RPM update it is also at `/usr/lib/localpass/firefox/localpass-firefox.xpi` when the release has a signed add-on.
 To update the extension in Chrome or a Chromium browser, click **Reload** on LocalPass in `chrome://extensions`
 after the RPM update: it was loaded from `/usr/lib/localpass/extension`, which the update has just replaced.
 
 **Arch-based Linux (Arch, CachyOS, ...).** Install the release's package with
-`sudo pacman -U ./localpass-<version>-1-x86_64.pkg.tar.zst` (not signed; check its SHA-256 line first); it includes
-the signed Firefox add-on at `/usr/lib/localpass/firefox/localpass-firefox.xpi` when the release has one. Or build it
+`sudo pacman -U ./localpass-<version>-1-x86_64.pkg.tar.zst` (not signed; check its SHA-256 line first). Or build it
 from your checkout with `cd packaging/arch && makepkg -si`: it packages the committed state only (uncommitted changes
-are left out), needs bun on PATH, and includes the Firefox add-on when you put a `localpass-firefox.xpi` beside the
-PKGBUILD. To update, install a newer package the same way; the per-user files stay in the same
+are left out) and needs bun on PATH. To update, install a newer package the same way; the per-user files stay in the same
 places as on Fedora. `sudo pacman -R localpass` removes only the program files, so turn off Settings → Browser
 extension and start at login first, as on Fedora. KDE Plasma shows the tray icon without extras.
 
@@ -191,9 +187,7 @@ git push origin main v0.3.0      # the tag starts .github/workflows/release.yml
 ```
 
 The workflow checks the tag against the version files, builds the installer and the extension zip on Windows and
-the Fedora RPM, the Arch package and the signed APK on Linux, has Mozilla sign the Firefox add-on (repository secrets
-`AMO_JWT_ISSUER` and `AMO_JWT_SECRET`; without them the release has no `.xpi`; the RPM and Arch jobs wait for this
-step and put a signed `.xpi` into their packages as well), adds `SHA256SUMS.txt` and build attestations, and creates a **draft** release with the
+the Fedora RPM, the Arch package and the signed APK on Linux (no Firefox add-on since 0.4.1), adds `SHA256SUMS.txt` and build attestations, and creates a **draft** release with the
 changelog section as its notes. Open the draft on GitHub, check the files, then press **Publish**. The Android
 signing key is stored as the secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD` and
 `ANDROID_KEY_ALIAS` of the repository environment `release`; the build fails if the APK is signed with any key
@@ -223,7 +217,7 @@ cd app && bun run build
 end over real TCP. It also covers recovery, wrong pairing codes, sync while
 locked, conflicts, and import/backup.
 
-## Browser extension (Windows: Chrome and Edge; Fedora: Firefox, Chrome, Chromium, Brave, Edge, Vivaldi)
+## Browser extension (Windows: Chrome and Edge; Linux: Chrome, Chromium, Brave, Edge, Vivaldi; Firefox no longer maintained)
 
 The extension fills logins from your vault and offers to save new ones. It talks to the LocalPass
 app on the same computer through the browser's native-messaging mechanism; nothing goes over a network.
@@ -302,6 +296,9 @@ and Edge; Firefox leaves those requests to its own flow). By default Windows Hel
 For Firefox on Fedora see the next subsection; for other apps and browsers on Windows see the section after it.
 
 ### Firefox on Fedora Linux
+
+> **Not maintained.** From 0.4.1 on, releases have no Firefox add-on, and the Firefox code is no longer
+> maintained or tested. v0.4.0's signed `.xpi` is the last one and may stop working with newer app versions.
 
 The same extension, built for Firefox, works with the Fedora app. (For Chrome and the Chromium browsers on
 Fedora see the browser extension section above.)
@@ -527,8 +524,8 @@ notification.
   The extension binds a password fill to the browser document and website that requested it. The badge uses
   only whether LocalPass has logins for the site. Save offers use the same wording before the vault is checked,
   and stay queued when a passkey request interrupts the panel.
-- The Firefox add-on is signed by Mozilla but not published there, and Firefox does not update it: install each
-  new `.xpi` yourself.
+- The Firefox add-on (last signed for v0.4.0) is no longer maintained or released; Firefox never updated it
+  by itself.
 - On Fedora the "Confirm it is you" check is your master password, in a dialog in the app (five wrong tries
   end that request). It proves that someone knows the master password, not that you are at the screen.
 - **Windows: programs running as you.** LocalPass does not defend the Windows
