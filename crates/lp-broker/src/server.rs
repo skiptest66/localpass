@@ -983,7 +983,7 @@ impl<H: Host> Broker<H> {
             id: b64u::encode(&random_bytes::<16>().ok()?),
             name: prompt.name,
             kind,
-            secret: random_bytes::<32>().ok()?.to_vec(),
+            secret: Zeroizing::new(random_bytes::<32>().ok()?.to_vec()),
             created_ms: now,
             last_used_ms: now,
         };

@@ -26,7 +26,7 @@ async fn pairing_then_reconnecting_with_the_secret() {
     let (_first, paired) = pair(&s, ClientKind::Extension).await;
     let id = &paired.credentials.client_id;
     let stored = s.host.clients.get(id).expect("client stored");
-    assert_eq!(stored.secret, *paired.credentials.secret);
+    assert_eq!(*stored.secret, *paired.credentials.secret);
     assert_eq!(s.host.prompts.lock().unwrap()[0].name, "Chrome extension");
 
     let mut c = login(&s, &paired.credentials).await;

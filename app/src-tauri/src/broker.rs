@@ -1010,7 +1010,7 @@ mod tests {
             id: id.into(),
             name: "Chrome extension".into(),
             kind: ClientKind::Extension,
-            secret: vec![7; 32],
+            secret: zeroize::Zeroizing::new(vec![7; 32]),
             created_ms: 1,
             last_used_ms: 1,
         }

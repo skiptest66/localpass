@@ -147,6 +147,9 @@ pub fn derive_key(vault_id: &str, create: bool, why: &'static str) -> Result<Key
     let mut sig = windows::core::Array::<u8>::new();
     CryptographicBuffer::CopyToByteArray(&buffer, &mut sig).map_err(|e| e.message().to_string())?;
     let key = hkdf_sha256(&sig, b"localpass/hello", b"quick-unlock-v1");
+    // The signature is deterministic, so it is as good as the key: wipe it before it is freed.
+    zeroize::Zeroize::zeroize(&mut *sig);
+    // The WinRT `buffer` still holds a copy of the signature until WinRT frees it; not wiped.
     Ok(key)
 }
 

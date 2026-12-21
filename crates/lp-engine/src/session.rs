@@ -122,11 +122,13 @@ impl Unlocked {
             return;
         }
         match op.decode_data(&self.vk) {
-            Ok(data) => {
+            Ok(mut data) => {
                 if let Some(time) = data.time() {
                     self.clock.observe(time, now_ms());
                 }
                 self.state.apply(op.author(), op.seq(), &data);
+                // The state holds its own copy; do not leave the decoded plaintext in freed heap.
+                lp_core::snapshot::wipe_ops(std::slice::from_mut(&mut data));
                 if policy == DataPolicy::ApplyFlagged {
                     self.flagged.insert(op.op_ref());
                 }

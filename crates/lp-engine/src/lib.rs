@@ -989,7 +989,19 @@ impl Engine {
     fn write_data_with_meta(
         s: &mut Unlocked,
         ctx: &VaultCtx,
-        op: DataOp<OpTime>,
+        mut op: DataOp<OpTime>,
+        local_meta: &[(&str, &[u8])],
+    ) -> Result<()> {
+        let result = Self::write_op(s, ctx, &op, local_meta);
+        // The state holds its own copy; wipe ours on every path, errors included.
+        lp_core::snapshot::wipe_ops(std::slice::from_mut(&mut op));
+        result
+    }
+
+    fn write_op(
+        s: &mut Unlocked,
+        ctx: &VaultCtx,
+        op: &DataOp<OpTime>,
         local_meta: &[(&str, &[u8])],
     ) -> Result<()> {
         // Every public write checks first; this is the backstop before any op is signed.
@@ -1002,7 +1014,7 @@ impl Engine {
                 .meta_set(meta::CLOCK_LAMPORT, &t.lamport.to_be_bytes())?;
         }
         let build =
-            |seq| create_versioned_data_op(ctx.op_version, ctx.vault_id, &s.vk, &s.sk, seq, &op);
+            |seq| create_versioned_data_op(ctx.op_version, ctx.vault_id, &s.vk, &s.sk, seq, op);
         let seq = if local_meta.is_empty() {
             ctx.replica.append_local(build)?.seq()
         } else {
@@ -1011,7 +1023,7 @@ impl Engine {
                 .append_local_data_batch(local_meta, |seq| Ok(vec![build(seq)?]))?;
             signed[0].seq()
         };
-        s.state.apply(ctx.me, seq, &op);
+        s.state.apply(ctx.me, seq, op);
         s.applied.insert(ctx.me, seq);
         Ok(())
     }

@@ -38,7 +38,7 @@ fn pre_upgrade_client(s: &Setup) -> Credentials {
             id: "pre-upgrade-client".into(),
             name: "Chrome extension".into(),
             kind: ClientKind::Extension,
-            secret: secret.clone(),
+            secret: Zeroizing::new(secret.clone()),
             created_ms: 1,
             last_used_ms: 1,
         })

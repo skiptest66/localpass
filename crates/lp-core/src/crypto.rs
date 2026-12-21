@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
@@ -188,16 +188,34 @@ impl KdfParams {
 /// Derives the key-encryption key from the master password (NFKC-normalized).
 pub fn derive_kek(password: &str, salt: &[u8], params: KdfParams) -> Result<Key32> {
     params.validate()?;
-    let normalized: Zeroizing<String> = Zeroizing::new(password.nfkc().collect());
-    let argon = Argon2::new(
-        Algorithm::Argon2id,
-        Version::V0x13,
-        Params::new(params.m_kib, params.t, params.p, Some(KEY_LEN))
-            .map_err(|e| CoreError::Kdf(e.to_string()))?,
-    );
+    // NFKC grows UTF-8 at most 11x (UAX #15); reserving that up front means the String never
+    // reallocates and leaves a partial copy of the password behind.
+    let max_len = password
+        .len()
+        .checked_mul(11)
+        .ok_or_else(|| CoreError::Kdf("password too long".into()))?;
+    let mut normalized = Zeroizing::new(String::new());
+    normalized
+        .try_reserve_exact(max_len)
+        .map_err(|e| CoreError::Kdf(e.to_string()))?;
+    normalized.extend(password.nfkc());
+    let params = Params::new(params.m_kib, params.t, params.p, Some(KEY_LEN))
+        .map_err(|e| CoreError::Kdf(e.to_string()))?;
+    // Argon2 does not wipe its own block memory, so we own it and wipe it on drop.
+    let mut blocks: Zeroizing<Vec<Block>> = Zeroizing::new(Vec::new());
+    blocks
+        .try_reserve_exact(params.block_count())
+        .map_err(|e| CoreError::Kdf(e.to_string()))?;
+    blocks.resize(params.block_count(), Block::new());
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = [0u8; KEY_LEN];
     argon
-        .hash_password_into(normalized.as_bytes(), salt, &mut out)
+        .hash_password_into_with_memory(
+            normalized.as_bytes(),
+            salt,
+            &mut out,
+            blocks.as_mut_slice(),
+        )
         .map_err(|e| CoreError::Kdf(e.to_string()))?;
     Ok(Key32(out))
 }
@@ -364,6 +382,24 @@ mod tests {
         assert_eq!(a, b);
         let c = derive_kek("pass", b"saltsaltsaltsalt", p).unwrap();
         assert_ne!(a, c);
+    }
+
+    /// Existing vaults must keep unlocking: the KDF output is fixed by the format.
+    #[test]
+    fn kek_known_answer() {
+        let kek = derive_kek(
+            "pa\u{0301}ss",
+            b"saltsaltsaltsalt",
+            KdfParams::insecure_for_tests(),
+        )
+        .unwrap();
+        assert_eq!(
+            kek.as_bytes(),
+            &[
+                117, 40, 107, 114, 59, 233, 220, 253, 124, 166, 59, 117, 79, 95, 81, 194, 133, 70,
+                251, 42, 22, 67, 110, 114, 82, 171, 145, 43, 183, 161, 1, 11
+            ]
+        );
     }
 
     #[test]

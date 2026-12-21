@@ -1,4 +1,4 @@
-# Progress (updated 2026-12-18)
+# Progress (updated 2026-12-21)
 Goal: 0.4.1 = fix the five open GitHub issues (#2, #7, #6, #4, #5) on branch `0.4.1`; release only when the owner asks.
 Plan: docs/plans/2026-12-18-0-4-1-open-issues.md (approved 2026-12-18; all five tasks implemented)
 Done:
@@ -34,3 +34,19 @@ Rules from the owner:
 - Firefox is unmaintained (.agents/decisions/0001-firefox-unmaintained.md).
 - Agents: Opus at medium effort, at most two at once; the main session briefs, checks and re-runs the checks.
 Gotcha: local makepkg keeps a mirror in packaging/arch/localpass/ (git-ignored); delete it after switching branches.
+
+## Memory secret wiping (2026-12-21)
+Plan: docs/plans/2026-12-21-memory-secret-wiping.md (approved and done 2026-12-21, uncommitted).
+Done:
+- Task 1: decoded/written DataOps are wiped (`session.rs` `Unlocked::apply`; `lib.rs` `write_data_with_meta` -> `write_op`, all exit paths).
+- Task 2: `zeroize` enabled on argon2 and chacha20poly1305; `derive_kek` uses a caller-owned zeroized Argon2 block buffer and a
+  pre-reserved (fallible, 11x UAX #15) zeroized NFKC string; test `kek_known_answer` pins the KDF output.
+- Task 3: Windows Hello signature wiped after HKDF (the WinRT IBuffer copy is not wiped); `ClientRecord.secret` is
+  `Zeroizing<Vec<u8>>`, on-disk JSON unchanged (test `stored_record_format_is_unchanged`).
+- Reviewer pass: ship; its one important finding (unbounded NFKC allocation) is fixed. `scripts/verify` and
+  `cargo clippy -p localpass --all-targets -- -D warnings` pass on Windows.
+Waiting on: owner to commit. Then a separate plan (new session): secret fields sealed in RAM with the session key, VK wrapped by
+`CryptProtectMemory` on Windows. Open questions are in the plan: webview reload on lock, crash-dump exclusion (Linux
+`PR_SET_DUMPABLE`, Windows `WerSetFlags`), fewer copies on broker/UI paths (incl. base64 strings of the client secret, IPC copies),
+README limits note.
+Not checked: Android build (no NDK target run); no heap scan was done.
