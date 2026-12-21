@@ -642,7 +642,13 @@ async fn a_crash_during_the_review_or_after_prepared_resolves_on_restart() {
     laptop.unlock(LPW).unwrap();
     laptop.save_item(&login("After", "pw")).unwrap();
 
-    // After Prepared: completed.
+    // After Prepared: completed, and the restart still has this device's unlock policy.
+    let policy = crate::UnlockPolicy {
+        require_after_os_lock: false,
+        memory_only: true,
+    };
+    laptop.set_unlock_policy(policy, None).unwrap();
+    laptop.set_pending_for_tests(true, true);
     laptop.set_recovery_hooks(Hooks {
         at: Some((Step::AfterPrepared, Action::Crash)),
         ..Default::default()
@@ -663,6 +669,8 @@ async fn a_crash_during_the_review_or_after_prepared_resolves_on_restart() {
         phone.ctx().unwrap().vault_id
     );
     assert_eq!(laptop.status(), VaultStatus::Locked);
+    assert_eq!(laptop.unlock_policy(), policy);
+    assert_eq!(laptop.pending_for_tests(), (true, true));
     laptop.unlock(LPW).unwrap();
     assert_eq!(laptop.get_item(&id).unwrap().username, "bob");
     let archive = Store::open(&generation::db_path(ld.path(), 0)).unwrap();

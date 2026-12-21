@@ -107,16 +107,15 @@ fn to_value<T: serde::Serialize>(value: &T) -> Result<Value> {
 
 fn run(engine: &Engine, call: Call) -> Result<Value> {
     match call {
-        Call::Status => Ok(json!({
-            "status": status_name(engine.status()),
-            // Offer biometrics only when they may be used now; else the password form.
-            "quickUnlock": engine.quick_unlock_allowed_now(),
-            // Only when quick unlock is set up: otherwise the password is the only way anyway.
-            "passwordReason": engine
-                .quick_unlock_enabled()
-                .then(|| engine.password_reason())
-                .flatten(),
-        })),
+        Call::Status => {
+            let (allowed_now, password_reason) = engine.quick_unlock_state();
+            Ok(json!({
+                "status": status_name(engine.status()),
+                // Offer biometrics only when they may be used now; else the password form.
+                "quickUnlock": allowed_now,
+                "passwordReason": password_reason,
+            }))
+        }
         Call::UnlockPassword { password } => {
             engine.unlock(&password)?;
             Ok(Value::Null)

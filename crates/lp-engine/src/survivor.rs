@@ -1026,6 +1026,9 @@ impl Engine {
         let (replica, session, net) = verified?;
         drop(review.side.take());
 
+        // Before Prepared: a restart completes the join without this process's copy.
+        crate::recovery::carry_unlock_policy(&source.replica, &replica)?;
+
         // Prepared, then the activation point (3a's steps f and g).
         let _generations = self.inner.generations.lock().expect("generations");
         let mut state = generation::load(&review.dir)?;

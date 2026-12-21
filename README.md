@@ -473,9 +473,9 @@ notification.
   password. They are kept in LocalPass's data folder: someone signed in to your
   OS account who can edit that folder could clear them and use quick unlock
   (they could also record your keystrokes). **Quick unlock only after a password
-  unlock in this app run** does not depend on the disk and resists that, but
-  asks for the master password after every start of LocalPass, which on Android
-  happens often because the system stops apps in the background.
+  unlock in this app run** asks for the master password after every start of
+  LocalPass, which on Android happens often because the system stops apps in the
+  background.
 - In a current-format vault the Devices screen cannot remove a device. An old
   entry (for example from a device that deleted its vault and joined again;
   entries with the same name are marked "older" and "newer") can be hidden from

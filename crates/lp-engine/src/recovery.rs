@@ -297,6 +297,19 @@ struct Staged {
     replay: ReplayReport,
 }
 
+/// Copies this device's unlock policy (`unlock_policy.rs`; the device's, not the vault's) from
+/// the replaced vault's store to the new generation's: its settings and any pending password
+/// requirement.
+pub(crate) fn carry_unlock_policy(
+    old: &Replica,
+    new: &Replica,
+) -> std::result::Result<(), EngineError> {
+    if let Some(policy) = old.store().meta_get(meta::UNLOCK_POLICY)? {
+        new.store().meta_set(meta::UNLOCK_POLICY, &policy)?;
+    }
+    Ok(())
+}
+
 impl Engine {
     #[cfg(test)]
     pub(crate) fn set_recovery_hooks(&self, hooks: Hooks) {
@@ -742,6 +755,8 @@ impl Engine {
             if ctx.replica.version_vector()? != applied {
                 return Err(Abort::Clean(EngineError::StalePreview));
             }
+            // Before Prepared: a restart completes the switch without this process's copy.
+            carry_unlock_policy(&ctx.replica, &staged.replica)?;
             if let Some(p) = state.pending.as_mut() {
                 p.stage = Stage::Prepared;
             }
@@ -829,13 +844,9 @@ impl Engine {
     ) {
         // The unlock policy (`unlock_policy.rs`) is this device's, not the vault's: the new
         // generation keeps its settings and any pending password requirement. A failure only
-        // leaves the new store without it, which asks for the master password (the safe side).
-        if let Ok(Some(policy)) = old.replica.store().meta_get(meta::UNLOCK_POLICY)
-            && let Err(e) = new_ctx
-                .replica
-                .store()
-                .meta_set(meta::UNLOCK_POLICY, &policy)
-        {
+        // leaves the copy made before Prepared, which may miss the latest change.
+        // It was already copied before Prepared (`carry_unlock_policy`); this takes the latest.
+        if let Err(e) = carry_unlock_policy(&old.replica, &new_ctx.replica) {
             warn!(error = %e, "could not carry the unlock policy to the new vault");
         }
         *self.inner.store.write().expect("store") = new_ctx.replica.store_handle();

@@ -798,6 +798,34 @@ fn a_pending_password_requirement_survives_a_recovery() {
     assert_eq!(e.pending_for_tests(), (true, false));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_after_a_crashed_recovery_keeps_the_unlock_policy() {
+    for step in [Step::AfterPrepared, Step::AfterActivation] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = single(dir.path());
+        let policy = crate::UnlockPolicy {
+            require_after_os_lock: false,
+            memory_only: true,
+        };
+        e.set_unlock_policy(policy, None).unwrap();
+        e.set_pending_for_tests(true, true);
+        e.set_recovery_hooks(Hooks {
+            ttl: None,
+            at: Some((step, Action::Crash)),
+            ..Default::default()
+        });
+        let p = e.recovery_preview(PW).await.unwrap();
+        assert!(e.recovery_commit(&p.token).await.is_err(), "{step:?}");
+        drop(e);
+
+        // The restart, not this process, completes the switch.
+        let e = open(dir.path(), CURRENT_VAULT_FORMAT);
+        assert_eq!(e.ctx().unwrap().generation, 1, "{step:?}");
+        assert_eq!(e.unlock_policy(), policy, "{step:?}");
+        assert_eq!(e.pending_for_tests(), (true, true), "{step:?}");
+    }
+}
+
 #[test]
 fn quick_unlock_is_turned_off_by_a_recovery() {
     let dir = tempfile::tempdir().unwrap();

@@ -192,7 +192,7 @@ export function BrowserExtension({ settings, onChange }: { settings: AppSettings
               </>
             ) : (
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                <span className="font-medium">Firefox:</span> open <code>about:addons</code>, click the gear, choose Install Add-on From File, and pick the LocalPass add-on (the <code>.xpi</code> file from the release).
+                <span className="font-medium">Firefox:</span> the add-on is no longer maintained; v0.4.0 was the last release that included it.
               </p>
             ))}
           <p className="text-xs text-slate-500 dark:text-slate-400">

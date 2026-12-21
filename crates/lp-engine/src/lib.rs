@@ -293,6 +293,11 @@ pub(crate) struct Inner {
     /// Counts [`Engine::note_os_lock`] calls, so a password unlock clears only the OS locks
     /// that came before its password was checked (`unlock_policy.rs`).
     os_locks: AtomicU64,
+    /// In-memory copies of the unlock state: they keep what this run noted when a store write
+    /// fails (`unlock_policy.rs`).
+    memory_only_latch: AtomicBool,
+    os_lock_pending_mem: AtomicBool,
+    manual_pending_mem: AtomicBool,
     /// The one pending recovery preview (its secrets are wiped on drop).
     preview: Mutex<Option<recovery::Preview>>,
     /// The one open survivor review (`survivor.rs`): its staged generation is rolled back and
@@ -333,6 +338,9 @@ impl Engine {
                 session_generation: AtomicU64::new(0),
                 password_unlocked_this_run: AtomicBool::new(false),
                 os_locks: AtomicU64::new(0),
+                memory_only_latch: AtomicBool::new(false),
+                os_lock_pending_mem: AtomicBool::new(false),
+                manual_pending_mem: AtomicBool::new(false),
                 preview: Mutex::new(None),
                 survivor: Mutex::new(None),
                 generations: Mutex::new(()),

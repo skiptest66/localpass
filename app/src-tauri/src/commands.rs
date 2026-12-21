@@ -64,9 +64,7 @@ pub struct AppInfo {
 
 fn quick_unlock_info(app: &AppHandle, engine: &Engine) -> QuickUnlockInfo {
     let enabled = engine.quick_unlock_enabled();
-    // Only when quick unlock is set up: otherwise the password is the only way anyway.
-    let password_reason = enabled.then(|| engine.password_reason()).flatten();
-    let allowed_now = enabled && password_reason.is_none();
+    let (allowed_now, password_reason) = engine.quick_unlock_state();
     #[cfg(windows)]
     {
         let _ = app;

@@ -9,8 +9,8 @@
 //! - after every start of the app, when [`UnlockPolicy::memory_only`] is on.
 //!
 //! The state is local to this device (store meta [`meta::UNLOCK_POLICY`], never an op, never
-//! synced) and survives restarts. Anyone who can edit the data folder can clear it; the
-//! in-memory rule ([`UnlockPolicy::memory_only`]) does not depend on the disk.
+//! synced) and survives restarts. Anyone who can edit the data folder can clear it. A requirement
+//! noted during a run is also kept in memory, so a failed write does not drop it.
 
 use std::sync::atomic::Ordering;
 
@@ -47,7 +47,7 @@ pub struct UnlockPolicy {
 
 /// The stored value. A missing or unreadable one is the default: no password unlock on record,
 /// so the master password is needed (the safe side).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UnlockState {
     #[serde(default)]
     require_after_os_lock: bool,
@@ -83,13 +83,16 @@ impl Engine {
         })
     }
 
-    /// Reads, changes and writes the state under one store lock. A failed read writes nothing,
-    /// so it cannot turn the settings off.
+    /// Reads, changes and writes the state under one store lock; an unchanged state is not
+    /// written. A failed read writes nothing, so it cannot turn the settings off.
     pub(crate) fn update_unlock_state(&self, f: impl FnOnce(&mut UnlockState)) -> Result<()> {
         self.with_store(|s| {
-            let mut state = Self::try_read_unlock_state(s)?;
+            let old = Self::try_read_unlock_state(s)?;
+            let mut state = old.clone();
             f(&mut state);
-            s.meta_set(meta::UNLOCK_POLICY, &cbor::to_vec(&state)?)?;
+            if state != old {
+                s.meta_set(meta::UNLOCK_POLICY, &cbor::to_vec(&state)?)?;
+            }
             Ok(())
         })
     }
@@ -98,14 +101,19 @@ impl Engine {
     /// it may. The first reason that applies, in the order of [`PasswordReason`].
     pub fn password_reason(&self) -> Option<PasswordReason> {
         let state = self.with_store(|s| Self::read_unlock_state(s));
-        let boot = self.inner.config.boot_id.as_deref();
+        let inner = &*self.inner;
+        if state.memory_only {
+            inner.memory_only_latch.store(true, Ordering::SeqCst);
+        }
+        let boot = inner.config.boot_id.as_deref();
         if boot.is_none() || boot != state.last_password_boot.as_deref() {
             Some(PasswordReason::Boot)
-        } else if state.os_lock_pending {
+        } else if state.os_lock_pending || inner.os_lock_pending_mem.load(Ordering::SeqCst) {
             Some(PasswordReason::OsLock)
-        } else if state.manual_pending {
+        } else if state.manual_pending || inner.manual_pending_mem.load(Ordering::SeqCst) {
             Some(PasswordReason::Manual)
-        } else if state.memory_only && !self.inner.password_unlocked_this_run.load(Ordering::SeqCst)
+        } else if inner.memory_only_latch.load(Ordering::SeqCst)
+            && !inner.password_unlocked_this_run.load(Ordering::SeqCst)
         {
             Some(PasswordReason::AppRestart)
         } else {
@@ -116,7 +124,17 @@ impl Engine {
     /// Quick unlock is set up and may be used now. Callers that decide whether to offer quick
     /// unlock use this; [`Engine::quick_unlock_enabled`] only says it is set up.
     pub fn quick_unlock_allowed_now(&self) -> bool {
-        self.quick_unlock_enabled() && self.password_reason().is_none()
+        self.quick_unlock_state().0
+    }
+
+    /// (quick unlock may be used now, why the password is needed). The reason is given only
+    /// when quick unlock is set up: otherwise the password is the only way anyway.
+    pub fn quick_unlock_state(&self) -> (bool, Option<PasswordReason>) {
+        if !self.quick_unlock_enabled() {
+            return (false, None);
+        }
+        let reason = self.password_reason();
+        (reason.is_none(), reason)
     }
 
     /// Refuses with [`EngineError::PasswordRequired`] unless quick unlock may be used now.
@@ -150,8 +168,12 @@ impl Engine {
             // Compared under the store lock that `note_os_lock` writes under.
             if self.os_locks_seen() == os_locks_before {
                 s.os_lock_pending = false;
+                self.inner
+                    .os_lock_pending_mem
+                    .store(false, Ordering::SeqCst);
             }
             s.manual_pending = false;
+            self.inner.manual_pending_mem.store(false, Ordering::SeqCst);
         }) {
             // Only quick unlock stays refused until the next password unlock: the safe side.
             warn!(error = %e, "could not record the password unlock");
@@ -162,6 +184,8 @@ impl Engine {
     /// vault is already locked.
     pub fn lock_require_password(&self) -> Result<()> {
         self.lock();
+        // Before the read, so a failed read or write keeps it.
+        self.inner.manual_pending_mem.store(true, Ordering::SeqCst);
         self.update_unlock_state(|s| s.manual_pending = true)
     }
 
@@ -177,6 +201,7 @@ impl Engine {
             self.inner.os_locks.fetch_add(1, Ordering::SeqCst);
             if s.require_after_os_lock {
                 s.os_lock_pending = true;
+                self.inner.os_lock_pending_mem.store(true, Ordering::SeqCst);
             }
         })
     }
@@ -191,6 +216,7 @@ impl Engine {
         if let Err(e) = self.update_unlock_state(|s| {
             if s.require_after_os_lock {
                 s.os_lock_pending = true;
+                self.inner.os_lock_pending_mem.store(true, Ordering::SeqCst);
             }
         }) {
             // Quick unlock then stays allowed only if nothing else requires the password.
@@ -200,9 +226,12 @@ impl Engine {
 
     pub fn unlock_policy(&self) -> UnlockPolicy {
         let s = self.with_store(|s| Self::read_unlock_state(s));
+        if s.memory_only {
+            self.inner.memory_only_latch.store(true, Ordering::SeqCst);
+        }
         UnlockPolicy {
             require_after_os_lock: s.require_after_os_lock,
-            memory_only: s.memory_only,
+            memory_only: self.inner.memory_only_latch.load(Ordering::SeqCst),
         }
     }
 
@@ -229,7 +258,13 @@ impl Engine {
         let result = self.update_unlock_state(|s| {
             s.require_after_os_lock = policy.require_after_os_lock;
             s.memory_only = policy.memory_only;
+            if policy.memory_only {
+                self.inner.memory_only_latch.store(true, Ordering::SeqCst);
+            }
         });
+        if result.is_ok() && !policy.memory_only {
+            self.inner.memory_only_latch.store(false, Ordering::SeqCst);
+        }
         drop(session);
         result
     }
@@ -307,5 +342,91 @@ mod tests {
         e.lock();
         e.unlock(PW).unwrap();
         assert_eq!(e.password_reason(), None);
+    }
+
+    /// Stands in for a failed write: the stored record does not show what the run noted.
+    fn clear_stored_record(e: &Engine) {
+        let cleared = UnlockState {
+            require_after_os_lock: true,
+            last_password_boot: Some("boot".into()),
+            ..UnlockState::default()
+        };
+        e.with_store(|s| s.meta_set(meta::UNLOCK_POLICY, &cbor::to_vec(&cleared).unwrap()))
+            .unwrap();
+    }
+
+    #[test]
+    fn memory_only_survives_a_rewrite_of_the_stored_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        e.create_vault(PW, "Laptop").unwrap();
+        let on = UnlockPolicy {
+            require_after_os_lock: false,
+            memory_only: true,
+        };
+        e.set_unlock_policy(on, None).unwrap();
+        drop(e);
+
+        // A new run of the app: no password unlock yet.
+        let e = engine(dir.path());
+        assert_eq!(e.password_reason(), Some(PasswordReason::AppRestart));
+        clear_stored_record(&e);
+        assert_eq!(e.password_reason(), Some(PasswordReason::AppRestart));
+        assert!(e.unlock_policy().memory_only);
+        // Turning it off still needs the password grant.
+        let off = UnlockPolicy {
+            require_after_os_lock: true,
+            memory_only: false,
+        };
+        assert!(matches!(
+            e.set_unlock_policy(off, None),
+            Err(EngineError::PasswordCheckExpired)
+        ));
+    }
+
+    #[test]
+    fn an_os_lock_survives_a_rewrite_of_the_stored_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        e.create_vault(PW, "Laptop").unwrap();
+        let on = UnlockPolicy {
+            require_after_os_lock: true,
+            memory_only: false,
+        };
+        e.set_unlock_policy(on, None).unwrap();
+        e.note_os_lock().unwrap();
+        // Same as a write that failed: the stored record does not show the lock.
+        clear_stored_record(&e);
+        assert_eq!(e.password_reason(), Some(PasswordReason::OsLock));
+
+        e.lock();
+        e.unlock(PW).unwrap();
+        assert_eq!(e.password_reason(), None);
+    }
+
+    #[test]
+    fn a_manual_lock_survives_a_rewrite_of_the_stored_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        e.create_vault(PW, "Laptop").unwrap();
+        e.lock_require_password().unwrap();
+        clear_stored_record(&e);
+        assert_eq!(e.password_reason(), Some(PasswordReason::Manual));
+
+        e.unlock(PW).unwrap();
+        assert_eq!(e.password_reason(), None);
+    }
+
+    #[test]
+    fn an_unchanged_state_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        e.create_vault(PW, "Laptop").unwrap();
+        // A damaged record reads as the default, so a no-op update leaves its bytes alone.
+        e.with_store(|s| s.meta_set(meta::UNLOCK_POLICY, b"\xff not cbor"))
+            .unwrap();
+        e.update_unlock_state(|s| s.manual_pending = false).unwrap();
+        let raw = e.with_store(|s| s.meta_get(meta::UNLOCK_POLICY)).unwrap();
+        assert_eq!(raw.as_deref(), Some(&b"\xff not cbor"[..]));
     }
 }
