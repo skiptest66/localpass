@@ -583,34 +583,38 @@ impl VaultSnapshot {
         provenance: Provenance,
         flagged: &BTreeSet<OpRef>,
         undecryptable: u64,
-    ) -> Self {
+    ) -> Result<Self> {
         let items = state
             .items
             .values()
-            .map(|item| SnapItem {
-                id: item.id,
-                fields: item
-                    .fields
-                    .iter()
-                    .map(|(key, entries)| {
-                        let last = entries.len().saturating_sub(1);
-                        SnapField {
-                            key: key.clone(),
-                            entries: entries
-                                .iter()
-                                .enumerate()
-                                .map(|(i, e)| SnapEntry {
-                                    stamp: SnapStamp::of(&e.stamp),
-                                    value: e.value.clone(),
-                                    base: e.base.as_ref().map(SnapOpRef::of),
-                                    current: i == last,
-                                })
-                                .collect(),
-                        }
-                    })
-                    .collect(),
+            .map(|item| {
+                Ok(SnapItem {
+                    id: item.id,
+                    fields: item
+                        .fields
+                        .iter()
+                        .map(|(key, entries)| {
+                            let last = entries.len().saturating_sub(1);
+                            Ok(SnapField {
+                                key: key.clone(),
+                                entries: entries
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, e)| {
+                                        Ok(SnapEntry {
+                                            stamp: SnapStamp::of(&e.stamp),
+                                            value: (*state.open_entry(item, key, e)?).clone(),
+                                            base: e.base.as_ref().map(SnapOpRef::of),
+                                            current: i == last,
+                                        })
+                                    })
+                                    .collect::<Result<_>>()?,
+                            })
+                        })
+                        .collect::<Result<_>>()?,
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let folders = state
             .folders
             .iter()
@@ -643,7 +647,7 @@ impl VaultSnapshot {
             flagged: flagged.iter().map(SnapOpRef::of).collect(),
             undecryptable,
         };
-        Self {
+        Ok(Self {
             snapshot_version: SNAPSHOT_VERSION,
             source,
             items,
@@ -651,7 +655,7 @@ impl VaultSnapshot {
             purged,
             provenance,
             review,
-        }
+        })
     }
 
     /// Checks the bounds and invariants, then encodes. The result is a secret.

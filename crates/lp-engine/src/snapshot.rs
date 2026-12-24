@@ -154,7 +154,7 @@ pub(crate) fn capture(s: &Unlocked, replica: &Replica) -> Result<VaultSnapshot> 
         provenance,
         &s.flagged,
         s.undecryptable as u64,
-    ))
+    )?)
 }
 
 impl Engine {
@@ -246,7 +246,7 @@ impl Engine {
                 }
             };
             for (signed, op) in written.iter().zip(&built) {
-                s.state.apply(ctx.me, signed.seq(), op);
+                s.state.apply(ctx.me, signed.seq(), op)?;
                 s.applied.insert(ctx.me, signed.seq());
             }
             let now = now_ms();

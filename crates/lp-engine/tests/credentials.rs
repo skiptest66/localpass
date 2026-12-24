@@ -692,6 +692,11 @@ fn logins_for_another_site_are_reachable_only_as_live_logins() {
         .unwrap();
     }
     assert_eq!(e.search_logins("shop", 3).unwrap().len(), 3);
+    // Notes are sealed and left out of search.
+    let mut noted = login("Mail", "https://mail.example", "bob", "mail-pw");
+    noted.notes = "zebra".into();
+    e.save_item(&noted).unwrap();
+    assert!(e.search_logins("zebra", 10).unwrap().is_empty());
 
     // Filling for another site works for a live login and for nothing else.
     let fill = e

@@ -134,14 +134,15 @@ pub(crate) fn conflicts(e: &Engine) -> Vec<(String, String, String, Vec<String>)
         for item in s.state.items.values() {
             for field in item.conflicted_fields() {
                 let text = |v: &FieldValue| format!("{v:?}");
+                let current = s.state.reveal(item, field)?;
                 out.push((
                     item.id.to_string(),
                     field.to_string(),
-                    text(item.get(field).unwrap_or(&FieldValue::Null)),
+                    text(current.as_deref().unwrap_or(&FieldValue::Null)),
                     item.conflicts(field)
                         .into_iter()
-                        .map(|c| text(&c.value))
-                        .collect(),
+                        .map(|c| Ok(text(&*s.state.open_entry(item, field, c)?)))
+                        .collect::<Result<_, lp_core::CoreError>>()?,
                 ));
             }
         }
@@ -822,4 +823,156 @@ fn a_damaged_or_foreign_v2_backup_is_refused_before_anything_is_written() {
     );
     assert!(restored.restore_snapshot(&snap).is_err());
     assert_eq!(op_count(&restored), before);
+}
+
+fn state_dump(e: &Engine) -> String {
+    e.with_session(|s, _| Ok(format!("{:?}", s.state))).unwrap()
+}
+
+/// Whatever a dump of the unlocked process could show of the state (its `Debug` output) holds no
+/// secret value: saved, patched, synced in, conflicting, passkey, and after an unlock rebuild.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_unlocked_state_holds_no_plaintext_secret() {
+    let (pd, ld) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = open(pd.path(), CURRENT_VAULT_FORMAT);
+    phone.create_vault(PW, "Phone").unwrap();
+    phone.start_sync().await.unwrap();
+    let laptop = open(ld.path(), CURRENT_VAULT_FORMAT);
+    laptop
+        .join(
+            &phone.invite_start().unwrap().code,
+            &[addr(&phone)],
+            "laptop master pw",
+            "Laptop",
+        )
+        .await
+        .unwrap();
+    laptop.start_sync().await.unwrap();
+
+    let shared = phone
+        .save_item(&ItemInput {
+            totp: "CANARYTOTPSECRET".into(),
+            notes: "CANARY-notes-1".into(),
+            custom: vec![
+                CustomFieldData {
+                    id: None,
+                    label: "CANARY-label-hidden".into(),
+                    value: "CANARY-value-hidden".into(),
+                    hidden: true,
+                },
+                CustomFieldData {
+                    id: None,
+                    label: "CANARY-label-visible".into(),
+                    value: "CANARY-value-visible".into(),
+                    hidden: false,
+                },
+            ],
+            ..login("TITLE-VISIBLE", "CANARY-pw-1")
+        })
+        .unwrap();
+    phone
+        .save_item(&ItemInput {
+            kind: "card".into(),
+            title: "Card".into(),
+            card: Some(CardFields {
+                number: "CANARY-number".into(),
+                cvv: "CANARY-cvv".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    phone.update_login_password(&shared, "CANARY-pw-2").unwrap();
+    phone.passkey_create(&passkey_request()).unwrap();
+    sync(&phone, &laptop).await;
+    laptop.catch_up().unwrap();
+    phone
+        .update_login_password(&shared, "CANARY-pw-phone")
+        .unwrap();
+    laptop
+        .update_login_password(&shared, "CANARY-pw-laptop")
+        .unwrap();
+    sync(&laptop, &phone).await;
+    sync(&phone, &laptop).await;
+    phone.catch_up().unwrap();
+    assert_eq!(phone.get_item(&shared).unwrap().conflicts.len(), 1);
+
+    let private_key = phone
+        .with_session(|s, _| {
+            let item = s
+                .state
+                .items
+                .values()
+                .find(|i| i.has(lp_core::model::keys::PASSKEY_PRIVATE_KEY))
+                .expect("the passkey item");
+            let key = s
+                .state
+                .reveal(item, lp_core::model::keys::PASSKEY_PRIVATE_KEY)?;
+            Ok(key.unwrap().as_text().unwrap().to_string())
+        })
+        .unwrap();
+    assert!(!private_key.is_empty());
+    let check = |e: &Engine, what: &str| {
+        let dump = state_dump(e);
+        assert!(
+            dump.contains("TITLE-VISIBLE"),
+            "{what}: Debug must print the state"
+        );
+        for secret in ["CANARY", &private_key] {
+            assert!(
+                !dump.contains(secret),
+                "{what}: plaintext {secret} in the state"
+            );
+        }
+    };
+    check(&phone, "phone");
+    check(&laptop, "laptop");
+    phone.lock();
+    phone.unlock(PW).unwrap();
+    check(&phone, "phone after unlock");
+}
+
+/// Cost of sealing: materializes 5,000 items x 20 ops (two secret-class fields each) into a
+/// fresh state, with the fields sealed and with the same values under keys that stay plain.
+/// Signature checks and op decryption of a real unlock are the same in both and not measured.
+/// Run: `cargo test -p lp-engine --release -- --ignored seal_timing --nocapture`.
+#[test]
+#[ignore]
+fn seal_timing() {
+    use lp_core::hlc::Hlc;
+    use lp_core::model::{DataOp, FieldSet};
+    let author = lp_core::ids::DeviceId([1; 32]);
+    let ids: Vec<ItemId> = (0..5000).map(|_| ItemId::random().unwrap()).collect();
+    let time = |keys: [&str; 2]| {
+        let mut state = lp_core::materialize::VaultState::new().unwrap();
+        let start = std::time::Instant::now();
+        let mut seq = 0;
+        for round in 0..20u64 {
+            for item in &ids {
+                seq += 1;
+                let fields = keys
+                    .iter()
+                    .map(|k| FieldSet {
+                        key: (*k).into(),
+                        value: FieldValue::Text(format!("value-{round}-{k}-0123456789abcdef")),
+                        base: None,
+                    })
+                    .collect();
+                let hlc = Hlc {
+                    wall_ms: round + 1,
+                    counter: 0,
+                };
+                let op = DataOp::ItemSet {
+                    item: *item,
+                    hlc,
+                    fields,
+                };
+                state.apply(author, seq, &op).unwrap();
+            }
+        }
+        start.elapsed()
+    };
+    let plain = time(["x.password", "x.notes"]);
+    let sealed = time([lp_core::model::keys::PASSWORD, lp_core::model::keys::NOTES]);
+    println!("seal_timing: 100,000 ops, {plain:?} plain, {sealed:?} sealed");
 }

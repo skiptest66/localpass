@@ -13,5 +13,8 @@ pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 }
 
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    ciborium::de::from_reader(bytes).map_err(|e| CoreError::Malformed(e.to_string()))
+    // Plain `from_reader` decodes strings through an unwiped stack array; use a wiped one.
+    let mut scratch = zeroize::Zeroizing::new([0u8; 4096]);
+    ciborium::de::from_reader_with_buffer(bytes, &mut scratch[..])
+        .map_err(|e| CoreError::Malformed(e.to_string()))
 }

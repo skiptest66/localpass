@@ -1,4 +1,4 @@
-Status: approved 2026-12-21, done 2026-12-21 (Tasks 1-3; uncommitted, waiting for the owner). Open questions 1-5 still open.
+Status: approved 2026-12-21, done 2026-12-21 (Tasks 1-3; committed a5381b4). Open questions 1-5 moved into docs/plans/2026-12-21-sealed-secret-fields.md.
 
 # Plan: reduce plaintext secrets left in memory (dump exposure)
 

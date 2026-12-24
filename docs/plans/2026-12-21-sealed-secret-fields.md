@@ -1,0 +1,218 @@
+Status: approved 2026-12-21, in progress (Session A: Tasks 0-5 done; Session B: Tasks 6-7 done 2026-12-21, uncommitted, not yet reviewed; next: review, Tasks 8-9).
+
+# Plan: keep secret fields sealed in RAM while unlocked (KeePass-style), plus the remaining memory items
+
+## Context
+Follow-up to `docs/plans/2026-12-21-memory-secret-wiping.md` (Tasks 1-3 done, commit a5381b4 on `0.4.1`), its open
+question 4. Today the unlocked `VaultState` holds every value ever written in plaintext: `ItemState.fields:
+BTreeMap<String, Vec<FieldEntry>>` (`crates/lp-core/src/materialize.rs:77`), current + history + conflicts in one Vec.
+A dump of the unlocked app yields all passwords and their history. Goal: secret values stay sealed in RAM under a fresh
+per-unlock key and are opened one field at a time (reveal, copy, fill, TOTP, passkey signing), then wiped. On Windows
+the sealing keys and the vault key (VK) are additionally wrapped with `CryptProtectMemory(SAME_PROCESS)`.
+
+Fixed (not re-discussed): no per-record decryption (`OpHeader` has no item id; lists/search/`find_logins` need every
+title and URL; VK stays resident for sync); on-disk format and sync protocol unchanged.
+
+An independent Opus survey (read-only, 2026-12-21) mapped the read sites; the main session checked its core claims
+against the code (materialize.rs types and `conflicts()` equality at :134, `crypto::seal/open/hmac_sha256/ct_eq`,
+`windows-sys` 0.61 with `Win32_Security_Cryptography` already in lp-engine, card last-4 in `items::summary`, recovery
+`Preview.snapshot` and survivor `Review.candidates` holding plaintext, notes in search at `items.rs:871`).
+
+Owner decisions (2026-12-21):
+- Sealed = `keys::is_secret` (password, totp, card number/cvv, passkey private key, file.key) + **notes** + **every
+  `custom.*` value** (label included), and all history/conflict entries of those keys. Notes **leave search**.
+- Old open questions 1, 2, 3, 5 all join this plan: webview reload on lock; crash-dump exclusion in **release builds
+  only**; all of M7/M8 (fewer copies on broker/UI paths); README limits note as the last task.
+- Linux and Android: no `CryptProtectMemory` equivalent is implemented now (memfd_secret is kernel/config dependent,
+  Keystore needs a JNI round trip per open, keyctl likely blocked by Android seccomp). Write it in the README and open
+  a GitHub issue to come back to it.
+
+## Design
+- New `crates/lp-core/src/sealed.rs`:
+  - `MemSealer { enc: Key32, mac: Key32 }`, both `Key32::random()` per `VaultState` (so per unlock: `Unlocked::rebuild`
+    makes a new state); dropped (ZeroizeOnDrop) on lock.
+  - `Sealed { ct: Box<[u8]>, tag: [u8; 16], hint: Option<Box<str>> }`: `ct` = existing `crypto::seal` (XChaCha20-
+    Poly1305, random nonce) of the value's CBOR built in a `Zeroizing` buffer, AAD = item id ‖ field key; `tag` =
+    `hmac_sha256(mac, key ‖ 0 ‖ cbor)[..16]`, compared with `ct_eq`; `hint` = last 4 chars, only for `card.number`
+    (list subtitle).
+  - `FieldEntry.value` becomes private `StoredValue { Plain(FieldValue), Sealed(Sealed) }`. `Null`/`Bool`/`Unknown`
+    stay plain, so presence checks need no opening.
+  - `Revealed(FieldValue)`: Deref, `Drop` → `FieldValue::wipe()`, redacted `Debug`.
+  - `should_seal(key)`: `is_secret(key) || key == NOTES || key.starts_with(CUSTOM_PREFIX)`.
+- Accessors on `ItemState`/`VaultState`: `has(key)`, `reveal(item, key) -> Option<Revealed>`, `open_entry`,
+  `value_is(key, &FieldValue)` (tag), `same_value`, `card_last4`. `conflicts()` compares tags. `text()` gets
+  `debug_assert!(!should_seal(key))` to catch leftover readers.
+- Equality across two states (survivor: two keys) opens both values; only fields changed since the baseline.
+- Windows: `ProtectedKey32` (lp-core, `[target.'cfg(windows)']` windows-sys dep) wraps the sealer keys and VK in place;
+  unwrapped **once per batch** (`rebuild`, `catch_up`, each `with_session`) into a `Zeroizing` guard, never per value.
+- Cost estimate (unmeasured): ~1-2 µs per sealed value on desktop, 4-10 µs on a phone; 5,000 items × 20 ops ≈ +0.15-0.3 s
+  desktop / +0.4-1.5 s phone at unlock, ~+70 B per entry. Task 7 adds an `#[ignore]` timing test to measure it.
+
+## Execution rules
+Each task goes to the `implementer` agent, **Opus at medium effort** (project rule; overrides the per-task tags below),
+one task per agent, at most two at once on disjoint files. The main session re-reads the diff, re-runs the verify, and
+a fresh `reviewer` pass runs after each session's batch. No commit or push unless the owner asks. 14 tasks → three
+sessions with `/wrap` between them.
+
+## Session A — accessors first, storage still plaintext
+
+### Task 0 [haiku] — docs bookkeeping
+- Files: `.agents/progress.md`, `docs/plans/2026-12-21-memory-secret-wiping.md`, `docs/plans/README.md`,
+  new `docs/plans/2026-12-21-sealed-secret-fields.md`
+- Goal: progress.md "Plan: … uncommitted" and the old plan's Status line → "committed a5381b4"; its index row status
+  "done (uncommitted)" → "done (committed a5381b4)"; save this plan (exact copy + status line) and add its index row.
+- Done when: the three lines say committed a5381b4; the new plan file and row exist.
+- Verify: `git diff --stat` shows only these four files.
+
+### Task 1 [sonnet] — sealed types
+- Files: new `crates/lp-core/src/sealed.rs`, `crates/lp-core/src/lib.rs`
+- Goal: `MemSealer`, `Sealed`, `StoredValue`, `Revealed`, `should_seal` as in Design; unit tests: round trip, AAD
+  binding (swapped item/key fails), equal values → equal tags, different keys → different tags, `Debug` redacted.
+- Done when: tests pass; nothing else uses the types yet.
+- Verify: `cargo test -p lp-core sealed && cargo clippy -p lp-core --all-targets -- -D warnings`
+
+### Task 2 [sonnet] — accessor API on the state (still plaintext)
+- Files: `crates/lp-core/src/materialize.rs`, `crates/lp-core/src/snapshot.rs`
+- Goal: `VaultState` owns a `MemSealer` (`VaultState::new() -> Result`; `Default` stays for tests); add the accessors
+  from Design; `conflicts()` uses `same_value`; `VaultSnapshot::capture` (`snapshot.rs:604`) reads through `open_entry`.
+- Done when: existing lp-core tests pass unchanged.
+- Verify: `cargo test -p lp-core`
+
+### Task 3 [sonnet] — items and lib read sites
+- Files: `crates/lp-engine/src/items.rs`, `crates/lp-engine/src/lib.rs`, `crates/lp-engine/src/session.rs`
+- Goal: `summary(state, item)` (card hint), `reveal` (returns `Zeroizing<String>`), `view`, `diff_fields`,
+  `patch_fields`, `custom_fields`, `password_history`, `has_notes`, search **without notes**, `get_item`,
+  `field_secret`, `totp_code` (open, compute, wipe), `resolve_conflict` go through the accessors; `session.rs` uses
+  `VaultState::new()?`. Callers of `summary` in `credentials.rs`/`duplicates.rs` only change at `.map(summary)`.
+- Done when: no direct `.value`/`text(secret key)` read left in these files.
+- Verify: `scripts/verify`
+
+### Task 4 [sonnet] — credentials and duplicates
+- Files: `crates/lp-engine/src/credentials.rs`, `crates/lp-engine/src/duplicates.rs`
+- Goal: `fill_login_checked`, `plan_save_login` (tag compare), `passkey_assert` (private key opened, used, wiped),
+  `update_login_password` becomes a password-only patch (no whole-item `get_item`/`save_item`), duplicates keyed by tag.
+  `LoginFill` zeroizes on drop and redacts `Debug`.
+- Done when: broker and Android provider tests unchanged and passing.
+- Verify: `scripts/verify && cargo build -p lp-broker --examples && cargo test -p lp-broker`
+
+### Task 5 [sonnet] — import/export and survivor
+- Files: `crates/lp-engine/src/import_export.rs`, `crates/lp-engine/src/survivor.rs`
+- Goal: import duplicate signature uses the tag (no `BTreeSet` of passwords); `passkey_export_fields`, `export_items`
+  open per field into `Zeroizing`; survivor comparisons (`:1232`, `:1339`) open both sides.
+- Done when: import/export and survivor tests pass.
+- Verify: `scripts/verify`
+
+## Session B — switch sealing on, protect keys on Windows
+
+### Task 6 [sonnet] — move lp-core tests off raw values
+- Files: `crates/lp-core/src/materialize.rs` (tests), `crates/lp-core/src/snapshot_tests.rs`,
+  `crates/lp-core/tests/logical_ordering.rs`, `crates/lp-core/tests/legacy_future_timestamp.rs`
+- Goal: tests read through the accessors (survey: `materialize.rs:437-441,:460,:549`, `logical_ordering.rs:37,:67-69`,
+  `legacy_future_timestamp.rs:48`, `snapshot_tests.rs:190,:383-387`).
+- Done when: no lp-core test reads `FieldEntry.value` or `text()` of a sealed key directly.
+- Verify: `cargo test -p lp-core`
+
+### Task 7 [opus] — seal on apply
+- Files: `crates/lp-core/src/materialize.rs`, `crates/lp-core/src/sealed.rs`, `crates/lp-engine/src/session.rs`,
+  one lp-engine test module
+- Goal: `apply` seals values whose key `should_seal`; `FieldEntry.value` private; canary tests: (a) lp-core — ops put a
+  unique canary in every sealed class (password, totp, card number/cvv, passkey private key, notes, hidden and visible
+  custom field), each with a history entry and a concurrent conflict; `format!("{state:?}")` contains no canary and
+  does contain a title canary; (b) lp-engine — the same through the public API (save, patch, sync catch-up,
+  `passkey_create`) and `with_session(|s, _| format!("{:?}", s.state))`; plus an `#[ignore]` timing test (5,000 items
+  × 20 ops) that prints the unlock time with and without sealing.
+- Done when: canary tests pass; timing numbers recorded in progress.md.
+- Verify: `scripts/verify && cargo test -p lp-engine --release -- --ignored seal_timing --nocapture`
+
+### Task 8 [opus] — Windows ProtectedKey32 for the sealer keys
+- Files: `crates/lp-core/Cargo.toml`, `crates/lp-core/src/crypto.rs`, `crates/lp-core/src/sealed.rs`,
+  `crates/lp-core/src/materialize.rs`, `crates/lp-engine/src/session.rs`
+- Goal: `ProtectedKey32` (CryptProtectMemory SAME_PROCESS in place on Windows; plain elsewhere); batch-unwrap guard used
+  by `rebuild`, `catch_up` and `with_session`. Test: raw bytes differ from the key on Windows, round trip everywhere.
+- Done when: sealer keys are stored only wrapped on Windows; no per-value unwrap; Task 7 timing re-run recorded.
+- Verify: `scripts/verify` (Windows host) and CI Windows job
+
+### Task 9 [sonnet] — wrap the VK
+- Files: `crates/lp-engine/src/session.rs`, `lib.rs`, `import_export.rs`, `snapshot.rs`, `survivor.rs`
+- Goal: `Unlocked.vk` is a `ProtectedKey32`; the ~9 use sites (`lib.rs:901,:1017,:1814`, `import_export.rs:524`,
+  `snapshot.rs:214,:222,:273`, `survivor.rs:987`, rebuild) open it for the call only.
+- Done when: no field of `Unlocked` holds the VK unwrapped; sync, quick unlock, pairing hand-over tests pass.
+- Verify: `scripts/verify`
+
+## Session C — remaining copies, dumps, renderer, README
+
+### Task 10 [sonnet] — long-lived plaintext outside VaultState
+- Files: `crates/lp-engine/src/recovery.rs`, `crates/lp-engine/src/survivor.rs`, `crates/lp-engine/src/items.rs`
+- Goal: recovery `Preview.snapshot` kept sealed with the existing `lp_core::snapshot::seal` and opened only when used;
+  survivor `Review.candidates` hold `Sealed` values (or a sealed `FieldSet`); `ItemView` wipes on drop.
+- Done when: an open recovery preview or survivor review holds no plaintext secret (canary check like Task 7).
+- Verify: `scripts/verify`
+
+### Task 11 [sonnet] — M7/M8: copies on broker and UI paths
+- Files: `crates/lp-broker/src/server.rs`, `crates/lp-broker/src/clients.rs`, `crates/lp-broker/src/nmhost.rs`,
+  `app/src-tauri/src/commands.rs`
+- Goal: broker `FillLogin`/save replies wipe their serialized JSON buffers after writing; the client secret's b64u
+  strings (serialize path, `open` message) are `Zeroizing`; Tauri `reveal_item_secret`/`copy_field` keep the value in
+  `Zeroizing` until handed to IPC/clipboard. The IPC/webview copies themselves cannot be wiped: noted for Task 14.
+- Done when: the listed buffers are wiped; stored client file and stdio protocol unchanged (existing tests).
+- Verify: `scripts/verify && cargo build -p lp-broker --examples && cargo test -p lp-broker`
+
+### Task 12 [sonnet] — crash-dump exclusion, release builds only
+- Files: `Cargo.toml` (windows-sys feature `Win32_System_ErrorReporting`), `app/src-tauri/src/lib.rs`
+- Goal: at the start of `run()` under `#[cfg(not(debug_assertions))]`: Linux `libc::prctl(PR_SET_DUMPABLE, 0)`,
+  Windows `WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP)`; failures logged, not fatal. Not on the native-messaging
+  helper path unless it already shares `run()`.
+- Done when: release build on Linux shows `Dumpable: 0`-equivalent (`/proc/<pid>/status` is root-owned / `cat
+  /proc/sys/...` check documented); debug build unchanged.
+- Verify: `scripts/verify` + CI Windows job; manual Linux check by the owner
+
+### Task 13 [sonnet] — reload the webview on lock
+- Files: `app/src/App.tsx`
+- Goal: when a `status` event reports `locked` (desktop and Android), `window.location.reload()` so revealed/edited
+  values and the typed master password leave the renderer heap. Done when: every lock path (button, auto-lock,
+  OS lock, browser) reloads once. Approvals are already closed on lock
+  (`approvalsStayOpen` is `unlocked` only) and `Unlock` re-queries `brokerUnlockWaiting` on mount, so nothing is lost;
+  check that Hello is not offered twice and a hidden window stays hidden.
+- Verify: `cd app && bun run build && bun test`; `bun run e2e/app.ts` (Windows)
+
+### Task 14 [haiku] — README limits + follow-up issue
+- Files: `README.md` ("Security notes and limits")
+- Goal: what is now sealed and what is not (titles, URLs, usernames, folders plaintext; notes out of search); Windows
+  key wrapping and its limit (same-user injected code can call `CryptUnprotectMemory`); Linux/Android have no
+  equivalent yet (key in ordinary RAM; Linux release core dumps disabled); master password copies in IPC/webview (M3),
+  network/Noise/signing keys resident for sync and Android Java strings (M10).
+- Then the main session shows the owner the text of a GitHub issue "Protect the in-RAM sealing key and vault key on
+  Linux and Android" (options: memfd_secret, mlock + MADV_DONTDUMP, kernel keyring, Android Keystore) and creates it
+  with `gh issue create` after the owner agrees; link it from progress.md.
+- Done when: README section updated; issue created (after the owner's OK) and linked in progress.md.
+- Verify: README renders; issue URL recorded.
+
+## Open questions
+None left: all decisions above were answered by the owner on 2026-12-21.
+
+## Verification (end to end)
+- `scripts/verify && (cd app && bun run build && bun test)`; `cargo build -p lp-broker --examples && cargo test -p lp-broker`.
+- Canary tests (Task 7) are the proof that `VaultState` holds no plaintext of sealed fields.
+- Windows: `bun run e2e/app.ts`, `bun run e2e/run.ts`, `bun run e2e/passkeys.ts` (fill, save, passkey sign through
+  sealed values). Android: owner's device check (`e2e/android.ts`) as before; Android code stays uncompiled here.
+- Owner device checks: unlock time on a large vault (desktop and phone), reveal/copy/TOTP/fill, lock flash.
+
+Stop after: Task 14 and the issue created; report, update `.agents/progress.md`, suggest `/wrap`. Each session also
+stops after its last task (A: Task 5, B: Task 9) with `/wrap`. Out of scope: per-record decryption, any
+on-disk/sync format change, Linux/Android key protection (the issue), release/tag.
+
+## Changes (2026-12-21, after Session A review)
+
+Carried into Session B:
+
+- (a) Task 7: `MemSealer::open` (and preferably `lp_core::cbor::from_slice`, used for op decode) decodes with
+  `ciborium::de::from_reader_with_buffer` and a `Zeroizing` scratch buffer. Plain `from_reader` decodes strings
+  through an unwiped 4 KiB stack array (`ciborium-0.2.2/src/de/mod.rs:829`), and longer strings are assembled in
+  segments. The op-decode path already has this today.
+- (b) Task 7: `ItemState::card_last4` still reads `text(CARD_NUMBER)`; switch it to `Sealed::hint()` and keep the
+  empty-number filter (store sets `Some("")` for an empty number). Keep one copy of the last-4 logic (it is
+  duplicated in `sealed.rs` `store`).
+- (c) Task 7: remaining direct reads to switch (all in lp-core, marked `shortcut:`): `value_is`, `tag`,
+  `open_entry`, `same_value`, `apply`. The `expected` copies in survivor.rs (~:934) stay for Task 10.
+- (d) Not covered by a test: duplicates skipping an `Unknown` password (Engine cannot write one); covered only by
+  the `has` unit test.

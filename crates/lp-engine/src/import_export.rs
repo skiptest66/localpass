@@ -8,7 +8,7 @@ use std::path::Path;
 use lp_core::clock::OpTime;
 use lp_core::hlc::now_ms;
 use lp_core::ids::FolderId;
-use lp_core::materialize::ItemState;
+use lp_core::materialize::{ItemState, VaultState};
 use lp_core::model::{DataOp, FieldSet, FieldValue, keys, kinds};
 use lp_core::op::create_versioned_data_op;
 use lp_core::passkey::{PasskeyKey, b64u};
@@ -180,17 +180,20 @@ fn backed_up_passkey(item: &ImportItem) -> Option<std::result::Result<BackedUpPa
 }
 
 /// The custom fields that carry a passkey through an export.
-fn passkey_export_fields(item: &ItemState) -> Vec<ImportField> {
-    PASSKEY_FIELDS
-        .iter()
-        .filter_map(|&key| {
-            item.text(key).map(|value| ImportField {
+fn passkey_export_fields(state: &VaultState, item: &ItemState) -> Result<Vec<ImportField>> {
+    let mut fields = Vec::new();
+    for key in PASSKEY_FIELDS {
+        if let Some(value) = state.reveal(item, key)?
+            && let Some(text) = value.as_text()
+        {
+            fields.push(ImportField {
                 label: key.to_string(),
-                value: value.to_string(),
+                value: text.to_string(),
                 hidden: key == keys::PASSKEY_PRIVATE_KEY,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok(fields)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -202,16 +205,17 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
+/// The duplicate key of an item; the password only as its per-unlock tag, never in plaintext.
 fn signature(
     title: &str,
     username: &str,
-    password: &str,
+    password: [u8; 16],
     url: Option<&str>,
-) -> (String, String, String, String) {
+) -> (String, String, [u8; 16], String) {
     (
         title.trim().to_lowercase(),
         username.to_string(),
-        password.to_string(),
+        password,
         url.unwrap_or("").to_string(),
     )
 }
@@ -352,23 +356,31 @@ impl Engine {
                 .iter()
                 .filter_map(|(id, f)| f.name.as_ref().map(|n| (n.to_lowercase(), *id)))
                 .collect();
+            // An unset password counts as an empty one, as an incoming "" does.
+            let no_password = s
+                .state
+                .tag_of(keys::PASSWORD, &FieldValue::Text(String::new()))?;
             let mut seen: BTreeSet<_> = s
                 .state
                 .items
                 .values()
                 .map(|i| {
                     let url = i
-                        .get(lp_core::model::keys::URLS)
+                        .get(keys::URLS)
                         .and_then(|v| v.as_list())
                         .and_then(|l| l.first().cloned());
-                    signature(
-                        i.text(lp_core::model::keys::TITLE).unwrap_or(""),
-                        i.text(lp_core::model::keys::USERNAME).unwrap_or(""),
-                        i.text(lp_core::model::keys::PASSWORD).unwrap_or(""),
+                    Ok(signature(
+                        i.text(keys::TITLE).unwrap_or(""),
+                        i.text(keys::USERNAME).unwrap_or(""),
+                        if i.has(keys::PASSWORD) {
+                            s.state.tag(i, keys::PASSWORD)?.unwrap_or(no_password)
+                        } else {
+                            no_password
+                        },
                         url.as_deref(),
-                    )
+                    ))
                 })
-                .collect();
+                .collect::<Result<_>>()?;
 
             let mut credentials: BTreeSet<String> = s
                 .state
@@ -379,10 +391,13 @@ impl Engine {
                 .collect();
 
             for (n, item) in list.iter().enumerate() {
+                let mut password = FieldValue::Text(item.password.clone());
+                let tag = s.state.tag_of(keys::PASSWORD, &password);
+                password.wipe();
                 let sig = signature(
                     &item.title,
                     &item.username,
-                    &item.password,
+                    tag?,
                     item.urls.first().map(String::as_str),
                 );
                 if skip_duplicates && !seen.insert(sig) {
@@ -530,7 +545,7 @@ impl Engine {
                     .collect()
             })?;
             for (signed, op) in written.iter().zip(&ops) {
-                s.state.apply(ctx.me, signed.seq(), op);
+                s.state.apply(ctx.me, signed.seq(), op)?;
                 s.applied.insert(ctx.me, signed.seq());
             }
             s.clock = clock;
@@ -552,7 +567,7 @@ impl Engine {
     /// `with_passkeys` is set, which only the encrypted backup does.
     pub(crate) fn export_items(&self, with_passkeys: bool) -> Result<Vec<ImportItem>> {
         self.with_session(|s, _| {
-            Ok(s.state
+            s.state
                 .items
                 .values()
                 .filter(|i| !i.is_trashed())
@@ -560,8 +575,8 @@ impl Engine {
                 .filter(|i| i.text(keys::KIND) != Some("file"))
                 .filter(|i| with_passkeys || i.text(keys::KIND) != Some(kinds::PASSKEY))
                 .map(|i| {
-                    let v = items::view(&s.state, i);
-                    ImportItem {
+                    let v = items::view(&s.state, i)?;
+                    Ok(ImportItem {
                         folder: v
                             .folder
                             .as_deref()
@@ -576,7 +591,7 @@ impl Engine {
                             cvv: c.cvv,
                         }),
                         custom: if v.kind == kinds::PASSKEY {
-                            passkey_export_fields(i)
+                            passkey_export_fields(&s.state, i)?
                         } else {
                             v.custom
                                 .into_iter()
@@ -595,9 +610,9 @@ impl Engine {
                         notes: v.notes,
                         totp: v.totp,
                         favorite: v.favorite,
-                    }
+                    })
                 })
-                .collect())
+                .collect()
         })
     }
 

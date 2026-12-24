@@ -618,31 +618,35 @@ mod tests {
         use crate::materialize::VaultState;
         let mut state = VaultState::default();
         let me = DeviceId([1; 32]);
-        state.apply(
-            me,
-            3,
-            &DataOp::VaultRecovered {
-                hlc: LogicalTime {
-                    lamport: 9,
-                    wall_ms: 1,
+        state
+            .apply(
+                me,
+                3,
+                &DataOp::VaultRecovered {
+                    hlc: LogicalTime {
+                        lamport: 9,
+                        wall_ms: 1,
+                    },
+                    recovery: record(4),
                 },
-                recovery: record(4),
-            },
-        );
+            )
+            .unwrap();
         assert!(state.devices.is_empty());
         assert!(state.items.is_empty());
         assert_eq!(state.recoveries.len(), 1);
         assert_eq!(state.max_lamport(), 9);
         // A legacy op is never read as one.
         let mut legacy = VaultState::default();
-        legacy.apply(
-            me,
-            3,
-            &DataOp::VaultRecovered {
-                hlc: Hlc::default(),
-                recovery: record(4),
-            },
-        );
+        legacy
+            .apply(
+                me,
+                3,
+                &DataOp::VaultRecovered {
+                    hlc: Hlc::default(),
+                    recovery: record(4),
+                },
+            )
+            .unwrap();
         assert!(legacy.recoveries.is_empty());
         state.wipe();
         assert!(state.recoveries.is_empty());
@@ -718,12 +722,12 @@ mod tests {
 
         // Never a device, a member or an item; a legacy op is never read as one.
         let mut state = VaultState::default();
-        state.apply(new_sk.device_id(), 1, &op);
+        state.apply(new_sk.device_id(), 1, &op).unwrap();
         assert!(state.devices.is_empty() && state.items.is_empty());
         assert_eq!(state.rejoins.len(), 1);
         assert_eq!(state.max_lamport(), 7);
         let mut old_state = VaultState::default();
-        old_state.apply(new_sk.device_id(), 1, &legacy);
+        old_state.apply(new_sk.device_id(), 1, &legacy).unwrap();
         assert!(old_state.rejoins.is_empty());
         state.wipe();
         assert!(state.rejoins.is_empty());

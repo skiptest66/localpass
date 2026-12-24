@@ -1,52 +1,40 @@
 # Progress (updated 2026-12-21)
-Goal: 0.4.1 = fix the five open GitHub issues (#2, #7, #6, #4, #5) on branch `0.4.1`; release only when the owner asks.
-Plan: docs/plans/2026-12-18-0-4-1-open-issues.md (approved 2026-12-18; all five tasks implemented)
-Done:
-- All five issues committed as 9a810ef on `0.4.1` (owner approved) and pushed to draft PR #9. Local verify passed
-  before the commit; PR #9 CI green on 9a810ef (all four jobs, including the Windows Rust job: fmt, clippy, tests).
-  #2 Cancel/Esc/close ends a browser-triggered unlock; #7 change-password text + "Replace the vault…" shortcut;
-  #6 `confirm_password` -> single-use `PasswordGrant` gates exports, join approval and quick-unlock enable;
-  #4 `unlock_policy.rs`: password after a boot (Windows: plus logon LUID), after an OS lock (setting), after
-  "Lock and require password", and in-memory mode; #5 hide stale devices locally ("older"/"newer").
-- Reviewer passes on #6 (ship) and #4 (6 findings, all fixed). README "Security notes and limits" updated.
-- Decision drafted: .agents/decisions/0002-quick-unlock-password-rules.md (committed; owner still to review it).
-- The commit body says "Closes #2 … #7": GitHub closes the issues when PR #9 merges into main.
-In progress: nothing half-done.
-Next step: the owner's device checks below.
-Waiting on: owner (device checks; review of decision 0002; release only on request).
+Goal: keep secret fields sealed in RAM while unlocked (plus remaining memory items), on branch `0.4.1`; release only on request.
+Plan: docs/plans/2026-12-21-sealed-secret-fields.md (approved 2026-12-21; 3 sessions; read its "Changes" section first)
+Done this session (all uncommitted, `scripts/verify` + `cargo test -p lp-broker` pass):
+- Session A, Tasks 0-5: `lp-core/src/sealed.rs` (MemSealer, Sealed, StoredValue, Revealed, should_seal); accessors on
+  VaultState/ItemState (`has`, `card_last4`, `reveal`, `open_entry`, `value_is`, `tag`, `tag_of`, `same_value`);
+  every lp-engine reader of a sealed key goes through them.
+- Behaviour changes: notes left search; `update_login_password` is a password-only patch; `LoginFill` wipes on drop;
+  duplicates/import duplicate check key on the 16-byte tag. Reviewer pass: no critical, findings 3-7 fixed.
+- Session B, Task 6: lp-core tests read sealed keys only through the accessors.
+- Session B, Task 7: storage is now SEALED. `FieldEntry.value` is a private `StoredValue`; `VaultState::apply` returns
+  `Result` (fails only if the OS RNG fails; the op is then half applied and `Unlocked.applied` already counts it, so
+  catch_up won't retry it: a known limit, review it). `MemSealer::open` and `cbor::from_slice` decode with a Zeroizing
+  scratch; `card_last4` comes from `Sealed::hint()`; `debug_assert` in `get`/`text` against sealed keys. Canary tests:
+  lp-core materialize.rs (CANARY), lp-engine `snapshot_tests::the_unlocked_state_holds_no_plaintext_secret`.
+  Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`, `apply` only, 5,000 items
+  x 20 ops, 200k sealed values): 160 ms plain vs 786 ms sealed (~3 us per sealed value, desktop release).
+  `scripts/verify` passed (re-run by the main session); lp-broker tests pass (agent run).
+- Earlier today: memory secret wiping committed a5381b4 (plan 2026-12-21-memory-secret-wiping.md, done).
+In progress: nothing half-done. Session B paused after Task 7 (owner hit the usage limit); NO reviewer pass yet for
+  Tasks 6-7.
+Next step: fresh `reviewer` pass on Tasks 6-7 (diff of crates/lp-core + crates/lp-engine/src/{session,lib,
+  import_export,snapshot,snapshot_tests}.rs), then Task 8 (Windows ProtectedKey32, re-run seal_timing), Task 9 (wrap
+  VK). Note: the gon hook caps `implementer` to sonnet; put `#opus` + reason in the prompt for [opus] tasks.
+Waiting on: owner to commit Sessions A-B when they choose; owner device checks for 0.4.1 (below).
 Verify: scripts/verify && (cd app && bun run build && bun test)
 
-Owner's device checks (this host has no Windows target and no Android NDK; Windows now compiles and passes clippy in CI,
-Android code is still uncompiled):
-- Windows: #2 Cancel/Esc/close with a browser waiting (window back to hidden/minimized).
-  #6 export/approve/enable quick unlock ask for the password after a Hello unlock. #4 reboot, Fast Startup
-  Shut down, sign-out/in -> password; Win+L with the setting on (vault locked too, via extension);
-  "Lock and require password"; in-memory mode across an app restart.
-- Android: `cargo clippy -p localpass --target aarch64-linux-android`; fingerprint still offered normally
-  (boot id log line); reboot and screen-off -> password; passkey/autofill activities show the reason note; `e2e/android.ts`.
-- Linux: Devices hide/unhide with a real re-joined device; Cancel on a Brave Origin-triggered unlock.
-Then: set the plan status in docs/plans/README.md.
-Flake seen once (Task 3 verify, passed every run since, including this commit's verify and CI): lp-engine
-`snapshot_tests::source_devices_are_provenance_and_never_members` (assert_eq left 0 right 1); find which assert if it recurs.
+Still open from 0.4.1 (PR #9 draft, CI green on 9a810ef; issues #2 #4 #5 #6 #7 close on merge):
+- Owner device checks: Windows #2 Cancel with a browser waiting, #6 password after Hello for export/approve/quick
+  unlock, #4 reboot / Fast Startup / sign-out / Win+L setting / "Lock and require password" / in-memory mode;
+  Android clippy for aarch64, fingerprint + reboot/screen-off password, `e2e/android.ts`; Linux Devices hide/unhide,
+  Cancel on a Brave Origin unlock. Then set plan statuses in docs/plans/README.md.
+- Owner to review decisions 0002 (quick-unlock password rules) and 0003 (notes sealed, out of search; draft).
 Rules from the owner:
-- Every fix goes on branch `0.4.1`. Tag/release ONLY when the owner asks. Releasing as 0.4.1 means deleting the
-  pushed v0.4.1 tag (points at 1a715f8) and re-tagging: confirm with the owner first.
-- Firefox is unmaintained (.agents/decisions/0001-firefox-unmaintained.md).
-- Agents: Opus at medium effort, at most two at once; the main session briefs, checks and re-runs the checks.
+- Fixes go on `0.4.1`. Tag/release ONLY on request; re-releasing 0.4.1 means deleting the pushed v0.4.1 tag
+  (1a715f8): confirm first. Firefox is unmaintained (decision 0001).
+- Agents: Opus at medium effort, at most two at once; main session briefs, checks, re-runs verify. Run coding agents
+  one at a time when they share the cargo workspace (parallel verifies see each other's half-done edits).
+Flake seen once: lp-engine `snapshot_tests::source_devices_are_provenance_and_never_members` (left 0 right 1).
 Gotcha: local makepkg keeps a mirror in packaging/arch/localpass/ (git-ignored); delete it after switching branches.
-
-## Memory secret wiping (2026-12-21)
-Plan: docs/plans/2026-12-21-memory-secret-wiping.md (approved and done 2026-12-21, uncommitted).
-Done:
-- Task 1: decoded/written DataOps are wiped (`session.rs` `Unlocked::apply`; `lib.rs` `write_data_with_meta` -> `write_op`, all exit paths).
-- Task 2: `zeroize` enabled on argon2 and chacha20poly1305; `derive_kek` uses a caller-owned zeroized Argon2 block buffer and a
-  pre-reserved (fallible, 11x UAX #15) zeroized NFKC string; test `kek_known_answer` pins the KDF output.
-- Task 3: Windows Hello signature wiped after HKDF (the WinRT IBuffer copy is not wiped); `ClientRecord.secret` is
-  `Zeroizing<Vec<u8>>`, on-disk JSON unchanged (test `stored_record_format_is_unchanged`).
-- Reviewer pass: ship; its one important finding (unbounded NFKC allocation) is fixed. `scripts/verify` and
-  `cargo clippy -p localpass --all-targets -- -D warnings` pass on Windows.
-Waiting on: owner to commit. Then a separate plan (new session): secret fields sealed in RAM with the session key, VK wrapped by
-`CryptProtectMemory` on Windows. Open questions are in the plan: webview reload on lock, crash-dump exclusion (Linux
-`PR_SET_DUMPABLE`, Windows `WerSetFlags`), fewer copies on broker/UI paths (incl. base64 strings of the client secret, IPC copies),
-README limits note.
-Not checked: Android build (no NDK target run); no heap scan was done.

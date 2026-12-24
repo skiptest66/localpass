@@ -1023,7 +1023,7 @@ impl Engine {
                 .append_local_data_batch(local_meta, |seq| Ok(vec![build(seq)?]))?;
             signed[0].seq()
         };
-        s.state.apply(ctx.me, seq, op);
+        s.state.apply(ctx.me, seq, op)?;
         s.applied.insert(ctx.me, seq);
         Ok(())
     }
@@ -1117,15 +1117,18 @@ impl Engine {
     }
 
     pub fn get_item(&self, id: &str) -> Result<ItemView> {
-        self.with_item(id, |state, item| Ok(items::view(state, item)))
+        self.with_item(id, items::view)
     }
 
     pub fn item_detail(&self, id: &str) -> Result<ItemDetail> {
-        self.with_item(id, |state, item| Ok(items::detail(state, item)))
+        self.with_item(id, items::detail)
     }
 
     pub fn reveal_item_secret(&self, id: &str, secret: &ItemSecret) -> Result<String> {
-        self.with_item(id, |_, item| items::reveal(item, secret))
+        // shortcut: the String leaves the wiping wrapper, until the app side takes Zeroizing.
+        self.with_item(id, |state, item| {
+            items::reveal(state, item, secret).map(|mut v| std::mem::take(&mut *v))
+        })
     }
 
     /// Writes only requested fields, using the current state under the session lock.
@@ -1143,7 +1146,7 @@ impl Engine {
                     "this item type is no longer supported".into(),
                 ));
             }
-            let fields = items::patch_fields(item, patch)?;
+            let fields = items::patch_fields(&s.state, item, patch)?;
             if fields.is_empty() {
                 return Ok(false);
             }
@@ -1183,7 +1186,7 @@ impl Engine {
                             "this item type is no longer supported".into(),
                         ));
                     }
-                    (id, items::diff(cur, desired))
+                    (id, items::diff(&s.state, cur, desired)?)
                 }
                 None => (
                     ItemId::random()?,
@@ -1315,7 +1318,8 @@ impl Engine {
             let winner = entries.last().expect("non-empty").stamp.op_ref();
             let fields = vec![FieldSet {
                 key: field.to_string(),
-                value: pick.value.clone(),
+                // The opened copy is wiped at the end of this statement; the op is sealed below.
+                value: FieldValue::clone(&*s.state.open_entry(item, field, pick)?),
                 base: Some(winner),
             }];
             let hlc = s.tick()?;
@@ -1351,10 +1355,11 @@ impl Engine {
                 .items
                 .get(&id)
                 .ok_or_else(|| EngineError::NotFound("item".into()))?;
-            let value = item
-                .get(field)
+            let value = s
+                .state
+                .reveal(item, field)?
                 .ok_or_else(|| EngineError::NotFound("field".into()))?;
-            let text = match (field, value) {
+            let text = match (field, &*value) {
                 (fkeys::TOTP, FieldValue::Text(uri)) => {
                     TotpSpec::parse(uri)?.code_at(now_ms() / 1000)
                 }
@@ -1375,10 +1380,13 @@ impl Engine {
                 .items
                 .get(&id)
                 .ok_or_else(|| EngineError::NotFound("item".into()))?;
-            let uri = item
-                .text(fkeys::TOTP)
-                .ok_or_else(|| EngineError::NotFound("2FA secret".into()))?;
-            let spec = TotpSpec::parse(uri)?;
+            let uri = s.state.reveal(item, fkeys::TOTP)?;
+            let spec = TotpSpec::parse(
+                uri.as_deref()
+                    .and_then(FieldValue::as_text)
+                    .ok_or_else(|| EngineError::NotFound("2FA secret".into()))?,
+            )?;
+            drop(uri);
             let now = now_ms() / 1000;
             Ok(TotpCode {
                 code: spec.code_at(now),

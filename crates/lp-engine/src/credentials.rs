@@ -17,9 +17,9 @@ pub use lp_core::passkey::{
 };
 use lp_core::totp::TotpSpec;
 use serde::Serialize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::items::{self, ItemInput, ItemQuery, ItemSummary, ItemView};
+use crate::items::{self, FieldPatch, ItemInput, ItemPatch, ItemQuery, ItemSummary};
 use crate::{Engine, EngineError, Result};
 
 /// A saved login that fits the page (no secrets).
@@ -37,8 +37,8 @@ pub struct LoginMatch {
     pub favorite: bool,
 }
 
-/// What to type into a login form.
-#[derive(Clone, Debug, Serialize)]
+/// What to type into a login form. The password and code are wiped on drop.
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginFill {
     pub id: String,
@@ -46,6 +46,22 @@ pub struct LoginFill {
     pub password: String,
     /// The current 2FA code, if the login has one.
     pub totp_code: Option<String>,
+}
+
+impl Drop for LoginFill {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.totp_code.zeroize();
+    }
+}
+
+impl std::fmt::Debug for LoginFill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginFill")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -158,23 +174,6 @@ fn candidate(item: &ItemState, record: PasskeyRecord) -> PasskeyCandidate {
     }
 }
 
-fn input_from_view(v: &ItemView) -> ItemInput {
-    ItemInput {
-        id: Some(v.id.clone()),
-        kind: v.kind.clone(),
-        title: v.title.clone(),
-        username: v.username.clone(),
-        password: v.password.clone(),
-        urls: v.urls.clone(),
-        notes: v.notes.clone(),
-        totp: v.totp.clone(),
-        folder: v.folder.clone(),
-        favorite: v.favorite,
-        card: v.card.clone(),
-        custom: v.custom.clone(),
-    }
-}
-
 fn saved_urls(item: &ItemState) -> Vec<String> {
     item.get(fkeys::URLS)
         .and_then(FieldValue::as_list)
@@ -196,7 +195,7 @@ impl Engine {
                 .items
                 .values()
                 .filter(|i| is_live_login(i))
-                .filter(|i| i.text(fkeys::PASSWORD).is_some() || i.text(fkeys::USERNAME).is_some())
+                .filter(|i| i.has(fkeys::PASSWORD) || i.text(fkeys::USERNAME).is_some())
                 .filter_map(|i| {
                     let urls = saved_urls(i);
                     let kind = origin::best_match(&urls, &origin)?;
@@ -208,8 +207,8 @@ impl Engine {
                             username: i.text(fkeys::USERNAME).unwrap_or("").to_string(),
                             url: urls.first().cloned(),
                             exact: kind == MatchKind::Exact,
-                            has_password: i.text(fkeys::PASSWORD).is_some(),
-                            has_totp: i.text(fkeys::TOTP).is_some(),
+                            has_password: i.has(fkeys::PASSWORD),
+                            has_totp: i.has(fkeys::TOTP),
                             favorite: i.flag(fkeys::FAVORITE),
                         },
                     ))
@@ -254,14 +253,22 @@ impl Engine {
                     "this login is not saved for this website".into(),
                 ));
             }
-            let totp_code = match item.text(fkeys::TOTP) {
-                Some(uri) => Some(TotpSpec::parse(uri)?.code_at(now_ms() / 1000)),
-                None => None,
+            // Each opened value is wiped when it drops at the end of its statement.
+            let totp_code = match s.state.reveal(item, fkeys::TOTP)?.as_deref() {
+                Some(FieldValue::Text(uri)) => Some(TotpSpec::parse(uri)?.code_at(now_ms() / 1000)),
+                _ => None,
             };
+            let password = s
+                .state
+                .reveal(item, fkeys::PASSWORD)?
+                .as_deref()
+                .and_then(FieldValue::as_text)
+                .unwrap_or("")
+                .to_string();
             Ok(LoginFill {
                 id: id.to_string(),
                 username: item.text(fkeys::USERNAME).unwrap_or("").to_string(),
-                password: item.text(fkeys::PASSWORD).unwrap_or("").to_string(),
+                password,
                 totp_code,
             })
         })
@@ -285,14 +292,14 @@ impl Engine {
                 username: item.text(fkeys::USERNAME).unwrap_or("").to_string(),
                 url: urls.first().cloned(),
                 exact: false,
-                has_password: item.text(fkeys::PASSWORD).is_some(),
-                has_totp: item.text(fkeys::TOTP).is_some(),
+                has_password: item.has(fkeys::PASSWORD),
+                has_totp: item.has(fkeys::TOTP),
                 favorite: item.flag(fkeys::FAVORITE),
             })
         })
     }
 
-    /// Live logins whose title, username, notes or address contain `query`, favourites first,
+    /// Live logins whose title, username or address contain `query`, favourites first,
     /// at most `limit`. No secrets. This reaches logins saved for any site, so a caller must
     /// ask the user before it answers a browser.
     pub fn search_logins(&self, query: &str, limit: usize) -> Result<Vec<ItemSummary>> {
@@ -331,35 +338,39 @@ impl Engine {
         }
         let origin = Origin::parse(origin)?;
         let username = username.trim();
+        // Compared with the saved one without opening it (no copy of the saved password).
+        let mut submitted = FieldValue::Text(password.to_string());
         let found = self.with_session(|s, _| {
-            Ok(s.state
-                .items
-                .values()
-                .filter(|i| is_live_login(i))
-                .filter(|i| {
-                    i.text(fkeys::USERNAME)
+            let mut found = Vec::new();
+            for i in s.state.items.values().filter(|i| {
+                is_live_login(i)
+                    && i.text(fkeys::USERNAME)
                         .unwrap_or("")
                         .trim()
                         .eq_ignore_ascii_case(username)
-                })
-                .filter_map(|i| {
-                    let urls = saved_urls(i);
-                    origin::best_match(&urls, &origin).map(|kind| {
-                        (
-                            i.text(fkeys::PASSWORD).unwrap_or("") == password,
-                            kind,
-                            SaveChange {
-                                id: i.id.to_string(),
-                                title: i.text(fkeys::TITLE).unwrap_or("(untitled)").to_string(),
-                                username: i.text(fkeys::USERNAME).unwrap_or("").to_string(),
-                                saved_url: urls.into_iter().next(),
-                                same_host: kind == MatchKind::Exact,
-                            },
-                        )
-                    })
-                })
+            }) {
+                let urls = saved_urls(i);
+                let Some(kind) = origin::best_match(&urls, &origin) else {
+                    continue;
+                };
+                found.push((
+                    s.state.value_is(i, fkeys::PASSWORD, &submitted)?,
+                    kind,
+                    SaveChange {
+                        id: i.id.to_string(),
+                        title: i.text(fkeys::TITLE).unwrap_or("(untitled)").to_string(),
+                        username: i.text(fkeys::USERNAME).unwrap_or("").to_string(),
+                        saved_url: urls.into_iter().next(),
+                        same_host: kind == MatchKind::Exact,
+                    },
+                ));
+            }
+            Ok(found
+                .into_iter()
                 .max_by(|a, b| (a.0, a.1, &a.2.id).cmp(&(b.0, b.1, &b.2.id))))
-        })?;
+        });
+        submitted.wipe();
+        let found = found?;
         Ok(match found {
             None => SavePlan::Create,
             Some((true, _, change)) => SavePlan::Unchanged { id: change.id },
@@ -435,24 +446,31 @@ impl Engine {
             return Err(EngineError::Invalid("there is no password to save".into()));
         }
         let item_id = ItemId::parse(id)?;
-        self.with_session(|s, _| {
-            s.state
+        let mut submitted = FieldValue::Text(password.to_string());
+        let unchanged = self.with_session(|s, _| {
+            let item = s
+                .state
                 .items
                 .get(&item_id)
                 .filter(|i| is_live_login(i))
-                .map(|_| ())
-                .ok_or_else(|| EngineError::NotFound("login".into()))
-        })?;
-        let view = self.get_item(id)?;
-        if view.password == password {
+                .ok_or_else(|| EngineError::NotFound("login".into()))?;
+            Ok(s.state.value_is(item, fkeys::PASSWORD, &submitted)?)
+        });
+        submitted.wipe();
+        if unchanged? {
             return Ok(SaveLoginOutcome {
                 id: id.to_string(),
                 status: SaveStatus::Unchanged,
             });
         }
-        let mut input = input_from_view(&view);
-        input.password = password.to_string();
-        self.save_item(&input)?;
+        // shortcut: the patch's String is not wiped, until ItemPatch takes Zeroizing.
+        self.patch_item(
+            id,
+            &ItemPatch {
+                password: FieldPatch::Set(password.to_string()),
+                ..Default::default()
+            },
+        )?;
         Ok(SaveLoginOutcome {
             id: id.to_string(),
             status: SaveStatus::Updated,
@@ -705,8 +723,12 @@ impl Engine {
                     "this passkey belongs to a different website".into(),
                 ));
             }
-            let private = item
-                .text(fkeys::PASSKEY_PRIVATE_KEY)
+            // The opened text is wiped at the end of this statement, the DER after signing.
+            let private = s
+                .state
+                .reveal(item, fkeys::PASSKEY_PRIVATE_KEY)?
+                .as_deref()
+                .and_then(FieldValue::as_text)
                 .and_then(|t| b64u::decode(t).ok())
                 .map(Zeroizing::new)
                 .ok_or_else(|| EngineError::Invalid("the passkey has no private key".into()))?;

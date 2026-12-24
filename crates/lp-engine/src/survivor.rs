@@ -659,12 +659,7 @@ impl Engine {
             .is_some_and(|r| r.source_vault == ctx.vault_id.as_bytes());
         let baseline = Baseline::of(record.as_ref().filter(|_| baseline_applies), genesis);
         let (candidates, changes, skipped) = self.with_ctx_session(ctx, |s, _| {
-            Ok(compute_review(
-                &s.state,
-                s.undecryptable,
-                &side_session.state,
-                &baseline,
-            ))
+            compute_review(&s.state, s.undecryptable, &side_session.state, &baseline)
         })?;
         review.rejoin_source = baseline_applies.then(|| ctx.vault_id.as_bytes().to_vec());
         review.candidates = candidates;
@@ -1223,14 +1218,12 @@ fn verify_joined(
         return Err(failed("the new vault's ops"));
     }
     for (item, key, value) in fields {
-        let current = session
-            .state
-            .items
-            .get(item)
-            .and_then(|i| i.winner(key))
-            .map(|e| &e.value);
-        if current != Some(value) {
-            return Err(failed(&format!("field {key} of item {item}")));
+        let wrong = || failed(&format!("field {key} of item {item}"));
+        let i = session.state.items.get(item).ok_or_else(wrong)?;
+        let e = i.winner(key).ok_or_else(wrong)?;
+        let current = session.state.open_entry(i, key, e).map_err(|_| wrong())?;
+        if *current != *value {
+            return Err(wrong());
         }
     }
     for (folder, name) in folders {
@@ -1254,7 +1247,7 @@ fn compute_review(
     undecryptable: usize,
     n: &VaultState,
     base: &Baseline,
-) -> (Vec<Candidate>, Vec<SurvivorChange>, SurvivorSkipped) {
+) -> Result<(Vec<Candidate>, Vec<SurvivorChange>, SurvivorSkipped)> {
     let mut out = Vec::new();
     let mut dto = Vec::new();
     let mut skipped = SurvivorSkipped {
@@ -1290,18 +1283,18 @@ fn compute_review(
                     skipped.passkey_already_there += 1;
                     continue;
                 }
-                let fields: Vec<FieldSet> = bi
-                    .fields
-                    .iter()
-                    .filter_map(|(key, entries)| {
-                        let w = entries.last()?;
-                        importable(&w.value).then(|| FieldSet {
+                let mut fields: Vec<FieldSet> = Vec::new();
+                for (key, entries) in &bi.fields {
+                    let Some(w) = entries.last() else { continue };
+                    let value = b.open_entry(bi, key, w)?;
+                    if importable(&value) {
+                        fields.push(FieldSet {
                             key: key.clone(),
-                            value: w.value.clone(),
+                            value: value.clone(),
                             base: None,
-                        })
-                    })
-                    .collect();
+                        });
+                    }
+                }
                 let cid = format!("item:{id}");
                 dto.push(SurvivorChange {
                     id: cid.clone(),
@@ -1331,12 +1324,18 @@ fn compute_review(
             Some(ni) => {
                 for (key, entries) in &bi.fields {
                     let Some(w) = entries.last() else { continue };
-                    if !base.after(&w.stamp) || matches!(w.value, FieldValue::Unknown) {
+                    if !base.after(&w.stamp) {
+                        continue;
+                    }
+                    let mine = b.open_entry(bi, key, w)?;
+                    if matches!(*mine, FieldValue::Unknown) {
                         continue;
                     }
                     let nw = ni.winner(key);
-                    let theirs = nw.map_or(&FieldValue::Null, |e| &e.value);
-                    if &w.value == theirs {
+                    // Two different states: compare opened values, never tags.
+                    let theirs_opened = nw.map(|e| n.open_entry(ni, key, e)).transpose()?;
+                    let theirs = theirs_opened.as_deref().unwrap_or(&FieldValue::Null);
+                    if *mine == *theirs {
                         skipped.identical += 1;
                         continue;
                     }
@@ -1348,7 +1347,7 @@ fn compute_review(
                         Some(e) if conflict => e.base,
                         Some(e) => Some(e.stamp.op_ref()),
                     };
-                    let secret = is_secret(key, &w.value) || is_secret(key, theirs);
+                    let secret = is_secret(key, &mine) || is_secret(key, theirs);
                     let cid = format!("field:{id}:{key}");
                     dto.push(SurvivorChange {
                         id: cid.clone(),
@@ -1357,9 +1356,9 @@ fn compute_review(
                         item_id: Some(id.to_string()),
                         item_title: title.clone(),
                         field: Some(key.clone()),
-                        field_label: Some(field_label(key, &w.value)),
+                        field_label: Some(field_label(key, &mine)),
                         secret,
-                        this_value: (!secret).then(|| show_value(key, &w.value, b)),
+                        this_value: (!secret).then(|| show_value(key, &mine, b)),
                         new_vault_value: (!secret).then(|| show_value(key, theirs, n)),
                         note: conflict.then(|| {
                             "Also changed in the new vault: importing keeps both values as a \
@@ -1374,7 +1373,7 @@ fn compute_review(
                             item: *id,
                             fields: vec![FieldSet {
                                 key: key.clone(),
-                                value: w.value.clone(),
+                                value: mine.clone(),
                                 base: set_base,
                             }],
                         },
@@ -1474,7 +1473,7 @@ fn compute_review(
             },
         });
     }
-    (out, dto, skipped)
+    Ok((out, dto, skipped))
 }
 
 /// A value a new item is created with: not cleared, and readable by this build (a value of a

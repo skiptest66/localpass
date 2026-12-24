@@ -14,6 +14,7 @@ pub mod origin;
 pub mod passgen;
 pub mod passkey;
 pub mod roster;
+pub mod sealed;
 pub mod snapshot;
 pub mod status;
 pub mod totp;
