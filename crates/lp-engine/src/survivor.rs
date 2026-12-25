@@ -22,6 +22,9 @@
 //!   conflict and the new vault's value stays available (`ItemState::conflicts`).
 //! * Something the new vault deleted for good is never brought back; something this device
 //!   deleted for good is only moved to the new vault's trash.
+//! * An open review holds no copy of a field value: a change names its entry in the old vault by
+//!   item, key and stamp, and the import opens it there. The old vault is frozen and entries are
+//!   never rewritten, so that is the value the user reviewed.
 //! * The old vault is frozen (no writes, sync or pairing) from the start of the join until the
 //!   review is committed or rolled back. A crash leaves the state file at `Staging` (rolled back
 //!   at the next start) or `Prepared` (completed), as in 3a.
@@ -43,14 +46,15 @@ use lp_core::cbor;
 use lp_core::clock::{LamportClock, OpClock, OpTime};
 use lp_core::crypto::{Key32, NoiseKeypair, ProtectedKey32, SigningKey, derive_kek, random_bytes};
 use lp_core::hlc::now_ms;
-use lp_core::ids::{DeviceId, FolderId, ItemId, VaultId};
+use lp_core::ids::{DeviceId, FolderId, ItemId, OpRef, VaultId};
 use lp_core::materialize::{FieldEntry, ItemState, Stamp, VaultState};
 use lp_core::model::{
     DataOp, FieldSet, FieldValue, MAX_DATA_OP_LEN, RecoveryRecord, RejoinRecord, keys as fkeys,
     kinds,
 };
 use lp_core::op::{OpClass, OpVersion, create_versioned_data_op};
-use lp_core::snapshot::{ReplayTarget, SnapshotSource};
+use lp_core::sealed::Revealed;
+use lp_core::snapshot::{ReplayTarget, SnapshotSource, wipe_ops};
 use lp_store::Store;
 use lp_sync::Replica;
 use lp_sync::pairing;
@@ -62,7 +66,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::format::{self, LEGACY_VAULT_FORMAT, LOGICAL_VAULT_FORMAT};
 use crate::generation::{self, Pending, Stage};
 use crate::keys::{self, VaultKeys, meta};
-use crate::recovery::{Abort, Step, Verified, fingerprint, vault_recovery_record};
+use crate::recovery::{Abort, Action, Step, Verified, fingerprint, vault_recovery_record};
 use crate::session::Unlocked;
 use crate::{
     Engine, EngineError, Inner, NewVault, PHASE_FROZEN, PHASE_LIVE, Result, VaultCtx, VaultStatus,
@@ -174,7 +178,7 @@ pub struct SurvivorReport {
 
 // ---- the open review ----
 
-/// A value to write, kept until the commit. Wiped on drop.
+/// A change to write if it is selected.
 struct Candidate {
     id: String,
     conflict: bool,
@@ -184,7 +188,7 @@ struct Candidate {
 enum Write {
     Fields {
         item: ItemId,
-        fields: Vec<FieldSet>,
+        fields: Vec<ReviewedField>,
     },
     Folder {
         folder: FolderId,
@@ -192,16 +196,20 @@ enum Write {
     },
 }
 
-impl Drop for Candidate {
+struct ReviewedField {
+    key: String,
+    /// The source entry whose value is written. `None`: `true`, which moves an item this device
+    /// deleted for good to the trash.
+    entry: Option<Stamp>,
+    base: Option<OpRef>,
+}
+
+/// The ops of an import, with their plaintext values; wiped on drop.
+struct ImportOps(Vec<DataOp<OpTime>>);
+
+impl Drop for ImportOps {
     fn drop(&mut self) {
-        match &mut self.write {
-            Write::Fields { fields, .. } => fields.iter_mut().for_each(|f| f.value.wipe()),
-            Write::Folder { name, .. } => {
-                if let Some(n) = name {
-                    n.zeroize();
-                }
-            }
-        }
+        wipe_ops(&mut self.0);
     }
 }
 
@@ -211,9 +219,9 @@ struct Side {
     session: Unlocked,
 }
 
-/// An open review: the frozen source, the staged generation and the values to import. Dropping
+/// An open review: the frozen source, the staged generation and the changes to import. Dropping
 /// it unused (cancel, expiry, [`Engine::lock`], engine drop) rolls the staged generation back
-/// while it is still `Staging`; secrets are wiped (`Unlocked`, `Key32`, candidates).
+/// while it is still `Staging`; the staged session is wiped.
 pub(crate) struct Review {
     engine: Weak<Inner>,
     token: [u8; 16],
@@ -231,7 +239,7 @@ pub(crate) struct Review {
     /// The record's source vault (this device's vault): a `DeviceRejoined` is written.
     rejoin_source: Option<Vec<u8>>,
     genesis: DeviceId,
-    kek: Key32,
+    kek: ProtectedKey32,
     device_name: String,
     quick_was_enabled: bool,
 }
@@ -409,8 +417,10 @@ impl Engine {
                 &blob,
             )?);
             let new_salt = Zeroizing::new(random_bytes::<16>()?);
-            let kek = derive_kek(&pw, &*new_salt, kdf)?;
-            Ok((new_salt, kek))
+            let mut kek = derive_kek(&pw, &*new_salt, kdf)?;
+            let protected = ProtectedKey32::new(&kek)?;
+            kek.zeroize();
+            Ok((new_salt, protected))
         })
         .await
         .map_err(|e| EngineError::Invalid(e.to_string()))??;
@@ -474,7 +484,7 @@ impl Engine {
         code: &str,
         addrs: &[SocketAddr],
         new_salt: &[u8],
-        kek: Key32,
+        kek: ProtectedKey32,
         device_name: String,
     ) -> Result<(Review, SurvivorPreview)> {
         let dir = self.inner.config.data_dir.clone();
@@ -568,7 +578,7 @@ impl Engine {
                 genesis,
                 keys: &new_keys,
                 salt: new_salt,
-                kek: &review.kek,
+                kek: &*review.kek.open()?,
                 device_name: &device_name,
                 initial_ops: std::slice::from_ref(&accept.genesis),
                 join_proof: Some(&proof),
@@ -894,10 +904,7 @@ impl Engine {
         if !self.is_active(&source) {
             return Err(Abort::Clean(EngineError::VaultReplaced));
         }
-        let old_sk = {
-            let s = guard.as_ref().ok_or(EngineError::Locked)?;
-            SigningKey::from_bytes(&s.sk.to_bytes())
-        };
+        let s = guard.as_ref().ok_or(EngineError::Locked)?;
         let side = review
             .side
             .as_mut()
@@ -907,14 +914,14 @@ impl Engine {
         let platform = self.inner.config.platform.clone();
 
         // The new ops, all of this device's new identity, after everything observed in N.
-        let mut ops: Vec<DataOp<OpTime>> = vec![DataOp::DeviceMetaSet {
+        let mut ops = ImportOps(vec![DataOp::DeviceMetaSet {
             device: n.me,
             hlc: side.session.tick()?,
             name: review.device_name.clone(),
             platform,
-        }];
-        let mut by_item: BTreeMap<ItemId, Vec<FieldSet>> = BTreeMap::new();
-        let mut folders: Vec<(FolderId, Option<String>)> = Vec::new();
+        }]);
+        let mut by_item: BTreeMap<ItemId, Vec<&ReviewedField>> = BTreeMap::new();
+        let mut folders: Vec<(FolderId, &Option<String>)> = Vec::new();
         let (mut imported, mut conflicts) = (0usize, 0usize);
         for c in review
             .candidates
@@ -925,58 +932,73 @@ impl Engine {
             conflicts += usize::from(c.conflict);
             match &c.write {
                 Write::Fields { item, fields } => {
-                    by_item
-                        .entry(*item)
-                        .or_default()
-                        .extend(fields.iter().cloned());
+                    by_item.entry(*item).or_default().extend(fields);
                 }
-                Write::Folder { folder, name } => folders.push((*folder, name.clone())),
+                Write::Folder { folder, name } => folders.push((*folder, name)),
             }
         }
-        let mut expected: Vec<(ItemId, String, FieldValue)> = Vec::new();
-        for (item, fields) in &by_item {
-            for f in fields {
-                expected.push((*item, f.key.clone(), f.value.clone()));
-            }
-        }
-        for (item, fields) in by_item {
-            let whole = DataOp::ItemSet {
+        let source_keys = s.state.open_keys()?;
+        for (&item, fields) in &by_item {
+            let values = fields
+                .iter()
+                .map(|f| source_value(&s.state, &item, f))
+                .collect::<Result<Vec<Option<Revealed>>>>()?;
+            let hlc = side.session.tick()?;
+            ops.0.push(DataOp::ItemSet {
                 item,
-                hlc: side.session.tick()?,
-                fields,
-            };
-            if cbor::encoded_len(&whole)? <= MAX_DATA_OP_LEN {
-                ops.push(whole);
+                hlc,
+                fields: fields
+                    .iter()
+                    .zip(&values)
+                    .map(|(f, value)| FieldSet {
+                        key: f.key.clone(),
+                        value: value.as_deref().cloned().unwrap_or(FieldValue::Bool(true)),
+                        base: f.base,
+                    })
+                    .collect(),
+            });
+            if cbor::encoded_len(&ops.0[ops.0.len() - 1])? <= MAX_DATA_OP_LEN {
                 continue;
             }
             // Too large for one op: one op per field (a field that still does not fit fails
-            // the whole import, nothing written).
-            let DataOp::ItemSet { fields, .. } = whole else {
-                unreachable!()
-            };
-            for f in fields {
-                ops.push(DataOp::ItemSet {
-                    item,
-                    hlc: side.session.tick()?,
-                    fields: vec![f],
-                });
+            // the whole import, nothing written). The times first: no `?` while the values are
+            // outside `ops`.
+            let times = fields
+                .iter()
+                .map(|_| side.session.tick())
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(DataOp::ItemSet { fields, .. }) = ops.0.pop() {
+                ops.0.extend(
+                    fields
+                        .into_iter()
+                        .zip(times)
+                        .map(|(f, hlc)| DataOp::ItemSet {
+                            item,
+                            hlc,
+                            fields: vec![f],
+                        }),
+                );
             }
         }
-        for (folder, name) in &folders {
-            ops.push(DataOp::FolderSet {
-                folder: *folder,
+        drop(source_keys);
+        for &(folder, name) in &folders {
+            ops.0.push(DataOp::FolderSet {
+                folder,
                 hlc: side.session.tick()?,
                 name: name.clone(),
             });
         }
         if let Some(sv) = &review.rejoin_source {
-            ops.push(DataOp::DeviceRejoined {
+            ops.0.push(DataOp::DeviceRejoined {
                 hlc: side.session.tick()?,
-                rejoin: RejoinRecord::sign(&old_sk, &n.vault_id, n.me, sv),
+                rejoin: RejoinRecord::sign(&s.sk, &n.vault_id, n.me, sv),
             });
         }
-        drop(old_sk);
+        if self.hook(Step::BeforeVerify) == Some(Action::Tamper) {
+            ops.0.remove(1);
+        }
         let last = ops
+            .0
             .iter()
             .filter_map(|o| match o.time() {
                 Some(OpTime::Logical(t)) => Some(t.lamport),
@@ -984,48 +1006,44 @@ impl Engine {
             })
             .max()
             .unwrap_or(0);
-        // Not `?` on the key: `ops` is wiped first on every path.
-        let written = side.session.vk.open().map(|vk| {
-            n.replica.append_local_data_batch(
-                &[(meta::CLOCK_LAMPORT, &last.to_be_bytes())],
-                |first| {
-                    ops.iter()
-                        .enumerate()
-                        .map(|(i, op)| {
-                            create_versioned_data_op(
-                                OpVersion::V2,
-                                n.vault_id,
-                                &vk,
-                                &side.session.sk,
-                                first + i as u64,
-                                op,
-                            )
-                        })
-                        .collect()
-                },
-            )
-        });
-        wipe_data_ops(&mut ops);
-        written??;
+        let vk = side.session.vk.open()?;
+        n.replica.append_local_data_batch(
+            &[(meta::CLOCK_LAMPORT, &last.to_be_bytes())],
+            |first| {
+                ops.0
+                    .iter()
+                    .enumerate()
+                    .map(|(i, op)| {
+                        create_versioned_data_op(
+                            OpVersion::V2,
+                            n.vault_id,
+                            &vk,
+                            &side.session.sk,
+                            first + i as u64,
+                            op,
+                        )
+                    })
+                    .collect()
+            },
+        )?;
+        drop(vk);
+        drop(ops);
         self.stop_at(Step::BeforeVerify)?;
 
         // Verify N from disk with a new connection.
         let ds = self.inner.secrets.load_or_create()?;
-        let verified = verify_joined(
+        let (replica, session, net) = verify_joined(
             &generation::db_path(&review.dir, review.target),
             n.vault_id,
             review.genesis,
             n.me,
             &review.kek,
             &ds,
-            &expected,
+            &s.state,
+            &by_item,
             &folders,
             review.rejoin_source.is_some(),
-        );
-        for (_, _, v) in expected.iter_mut() {
-            v.wipe();
-        }
-        let (replica, session, net) = verified?;
+        )?;
         drop(review.side.take());
 
         // Before Prepared: a restart completes the join without this process's copy.
@@ -1047,7 +1065,7 @@ impl Engine {
         generation::save(&review.dir, &state)?;
         // From here a restart completes the join: never rolled back.
         review.armed = false;
-        if self.hook(Step::AfterPrepared) == Some(crate::recovery::Action::Crash) {
+        if self.hook(Step::AfterPrepared) == Some(Action::Crash) {
             return Err(Abort::Crash);
         }
         state.activate(now_ms()).map_err(Abort::Stuck)?;
@@ -1149,28 +1167,47 @@ fn roll_back_staging_if_ours(dir: &Path, ctx: &VaultCtx) -> bool {
     }
 }
 
-fn wipe_data_ops(ops: &mut [DataOp<OpTime>]) {
-    for op in ops {
-        match op {
-            DataOp::ItemSet { fields, .. } => fields.iter_mut().for_each(|f| f.value.wipe()),
-            DataOp::FolderSet { name: Some(n), .. } => n.zeroize(),
-            _ => {}
-        }
-    }
+/// The value the review showed for `field`, opened from the source vault `state`; `None` if the
+/// field names no entry.
+fn source_value(
+    state: &VaultState,
+    item: &ItemId,
+    field: &ReviewedField,
+) -> Result<Option<Revealed>> {
+    let ReviewedField { key, entry, .. } = field;
+    let Some(stamp) = entry else {
+        return Ok(None);
+    };
+    let (i, entry) = state
+        .items
+        .get(item)
+        .and_then(|i| {
+            let entries = i.fields.get(key)?;
+            Some((i, entries.iter().find(|e| e.stamp == *stamp)?))
+        })
+        .ok_or_else(|| {
+            EngineError::Invalid(format!(
+                "field {key} of item {item} is no longer as reviewed; nothing was imported"
+            ))
+        })?;
+    Ok(Some(state.open_entry(i, key, entry)?))
 }
 
 /// The staged generation after the import: identity, format, keys, roster (this device a member
-/// that wrote no roster op), and every imported value current.
+/// that wrote no roster op), and every selected change current. The expected values are read from
+/// `source` again, not from the ops of the import, so a change lost while those were built is
+/// noticed.
 #[allow(clippy::too_many_arguments)]
 fn verify_joined(
     path: &Path,
     vault_id: VaultId,
     genesis: DeviceId,
     me: DeviceId,
-    kek: &Key32,
+    kek: &ProtectedKey32,
     ds: &Key32,
-    fields: &[(ItemId, String, FieldValue)],
-    folders: &[(FolderId, Option<String>)],
+    source: &VaultState,
+    selected: &BTreeMap<ItemId, Vec<&ReviewedField>>,
+    folders: &[(FolderId, &Option<String>)],
     rejoin: bool,
 ) -> std::result::Result<Verified, Abort> {
     let failed = |what: &str| {
@@ -1212,7 +1249,7 @@ fn verify_joined(
     if !replica.view().is_active(&me) {
         return Err(failed("this device is not a member"));
     }
-    let mut keys = keys::open_vault_keys(kek, b"vault", &vault_id, &me, &vault_blob)
+    let mut keys = keys::open_vault_keys(&*kek.open()?, b"vault", &vault_id, &me, &vault_blob)
         .map_err(|_| failed("the keys do not open with the password"))?;
     let (net_nk, net_noise) =
         keys::open_net(ds, &vault_id, &me, &net_blob).map_err(|_| failed("the network keys"))?;
@@ -1229,21 +1266,24 @@ fn verify_joined(
     if session.undecryptable != 0 {
         return Err(failed("the new vault's ops"));
     }
-    let _keys = session
-        .state
-        .open_keys()
-        .map_err(|_| failed("the sealing keys"))?;
-    for (item, key, value) in fields {
-        let wrong = || failed(&format!("field {key} of item {item}"));
-        let i = session.state.items.get(item).ok_or_else(wrong)?;
-        let e = i.winner(key).ok_or_else(wrong)?;
-        let current = session.state.open_entry(i, key, e).map_err(|_| wrong())?;
-        if *current != *value {
-            return Err(wrong());
+    let _keys = (source.open_keys()?, session.state.open_keys()?);
+    for (item, fields) in selected {
+        for f in fields {
+            let wrong = || failed(&format!("field {} of item {item}", f.key));
+            let expected = source_value(source, item, f)?;
+            let i = session.state.items.get(item).ok_or_else(wrong)?;
+            let e = i.winner(&f.key).ok_or_else(wrong)?;
+            let current = session
+                .state
+                .open_entry(i, &f.key, e)
+                .map_err(|_| wrong())?;
+            if *current != *expected.as_deref().unwrap_or(&FieldValue::Bool(true)) {
+                return Err(wrong());
+            }
         }
     }
     for (folder, name) in folders {
-        if session.state.folders.get(folder).map(|f| &f.name) != Some(name) {
+        if session.state.folders.get(folder).map(|f| &f.name) != Some(*name) {
             return Err(failed(&format!("folder {folder}")));
         }
     }
@@ -1256,8 +1296,8 @@ fn verify_joined(
 // ---- the review itself (pure) ----
 
 /// Compares this device's state `b` against the new vault's state `n` (see the module notes and
-/// `docs/handoff-phase9.md`, 9.2.3b). Returns the candidates (with the values to write), their
-/// DTOs (no secret values) and what was skipped.
+/// `docs/handoff-phase9.md`, 9.2.3b). Returns the candidates, their DTOs (no secret
+/// values) and what was skipped.
 fn compute_review(
     b: &VaultState,
     undecryptable: usize,
@@ -1300,14 +1340,13 @@ fn compute_review(
                     skipped.passkey_already_there += 1;
                     continue;
                 }
-                let mut fields: Vec<FieldSet> = Vec::new();
+                let mut fields: Vec<ReviewedField> = Vec::new();
                 for (key, entries) in &bi.fields {
                     let Some(w) = entries.last() else { continue };
-                    let value = b.open_entry(bi, key, w)?;
-                    if importable(&value) {
-                        fields.push(FieldSet {
+                    if importable(&*b.open_entry(bi, key, w)?) {
+                        fields.push(ReviewedField {
                             key: key.clone(),
-                            value: value.clone(),
+                            entry: Some(w.stamp),
                             base: None,
                         });
                     }
@@ -1388,9 +1427,9 @@ fn compute_review(
                         conflict,
                         write: Write::Fields {
                             item: *id,
-                            fields: vec![FieldSet {
+                            fields: vec![ReviewedField {
                                 key: key.clone(),
-                                value: mine.clone(),
+                                entry: Some(w.stamp),
                                 base: set_base,
                             }],
                         },
@@ -1438,9 +1477,9 @@ fn compute_review(
             conflict: false,
             write: Write::Fields {
                 item: *id,
-                fields: vec![FieldSet {
+                fields: vec![ReviewedField {
                     key: fkeys::TRASHED.into(),
-                    value: FieldValue::Bool(true),
+                    entry: None,
                     base: ni.winner(fkeys::TRASHED).map(|e| e.stamp.op_ref()),
                 }],
             },

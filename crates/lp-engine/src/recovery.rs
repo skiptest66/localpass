@@ -11,7 +11,9 @@
 //!
 //! Two steps: [`Engine::recovery_preview`] re-checks the master password, captures a snapshot
 //! and returns what would happen (no secrets); [`Engine::recovery_commit`] consumes that
-//! preview (single use, tied to the source generation and revision) and does the work.
+//! preview (single use, tied to the source generation and revision) and does the work. A pending
+//! preview keeps no snapshot: the commit captures it again, and the same revision (the highest
+//! seq per author) means the same ops, so the same content, roster and review.
 //!
 //! Steps of a commit, and what a crash at each leaves (the next `Engine::open` resolves it):
 //!
@@ -20,7 +22,8 @@
 //!    and wait (at most [`SYNC_DRAIN`]) until every sync session that was already running has
 //!    ended. One still running then: unfrozen, sync restarted if it was on,
 //!    [`EngineError::SyncStillRunning`], nothing written.
-//! 2. Under the session lock, re-check that the vault's revision is still the preview's.
+//! 2. Under the session lock, re-check that the vault's revision is still the preview's and
+//!    capture the snapshot, dated as in the preview. A failure here has nothing to undo.
 //! 3. State file: pending `Staging(N)`. Crash from here to 6: rolled back (N deleted).
 //! 4. Build generation N: transaction 1 = genesis and keys (no vault id yet); transaction 2 =
 //!    this device's record, the replay, the [`DataOp::VaultRecovered`] record, the clock, the
@@ -45,7 +48,9 @@ use std::time::{Duration, Instant};
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use lp_core::cbor;
 use lp_core::clock::{LamportClock, LogicalTime, MAX_LAMPORT, OpClock};
-use lp_core::crypto::{Key32, NoiseKeypair, SigningKey, derive_kek, random_bytes, sha256};
+use lp_core::crypto::{
+    Key32, NoiseKeypair, ProtectedKey32, SigningKey, derive_kek, random_bytes, sha256,
+};
 use lp_core::hlc::now_ms;
 use lp_core::ids::{DeviceId, VaultId};
 use lp_core::materialize::VaultState;
@@ -221,15 +226,14 @@ pub fn fingerprint(bytes: &[u8]) -> String {
 
 // ---- the pending preview ----
 
-/// A preview's secrets: the snapshot, the new password salt and key-encryption key. Wiped on
-/// drop (the snapshot wipes its values, `Key32` and the salt zeroize).
+/// What a commit needs from its preview: which state it showed and the new password salt and
+/// key-encryption key. No value of the vault.
 pub(crate) struct Preview {
     token: [u8; 16],
-    snapshot: VaultSnapshot,
+    source: SnapshotSource,
     salt: Zeroizing<[u8; 16]>,
-    kek: Key32,
+    kek: ProtectedKey32,
     generation: u64,
-    revision: Vec<u8>,
     created: Instant,
     ttl: Duration,
     /// The runtime the preview was made on: sync resumes on it when the preview ends, also
@@ -252,7 +256,8 @@ pub(crate) enum Step {
 
 /// `Fail`: a clean failure (everything undone). `Crash`: return at once, leaving files and the
 /// state file as they are, like a process killed at that point. `Tamper` (before verification):
-/// add one op to the new generation, so the content check must fail.
+/// add one op to the new generation (a survivor import: leave out its first selected change), so
+/// the content check must fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Action {
@@ -459,8 +464,10 @@ impl Engine {
                 &blob,
             )?);
             let new_salt = Zeroizing::new(random_bytes::<16>()?);
-            let kek = derive_kek(&pw, &*new_salt, kdf)?;
-            Ok((new_salt, kek))
+            let mut kek = derive_kek(&pw, &*new_salt, kdf)?;
+            let protected = ProtectedKey32::new(&kek)?;
+            kek.zeroize();
+            Ok((new_salt, protected))
         })
         .await
         .map_err(|e| EngineError::Invalid(e.to_string()))??;
@@ -501,7 +508,7 @@ impl Engine {
         &self,
         ctx: &Arc<VaultCtx>,
         new_salt: Zeroizing<[u8; 16]>,
-        kek: Key32,
+        kek: ProtectedKey32,
         rt: tokio::runtime::Handle,
     ) -> Result<RecoveryPreview> {
         let (quick, name) = {
@@ -515,7 +522,7 @@ impl Engine {
             )
         };
         let (snapshot, counts) = self.with_ctx_session(ctx, |s, ctx| {
-            Ok((capture(s, &ctx.replica)?, counts_of(&s.state)))
+            Ok((capture(s, &ctx.replica, now_ms())?, counts_of(&s.state)))
         })?;
         // Refused here already when the record could not be written.
         recovery_record(&snapshot, &ctx.me, u64::MAX)?;
@@ -553,8 +560,7 @@ impl Engine {
         };
         *self.inner.preview.lock().expect("preview") = Some(Preview {
             token,
-            revision: snapshot.source.revision.clone(),
-            snapshot,
+            source: snapshot.source.clone(),
             salt: new_salt,
             kek,
             generation: ctx.generation,
@@ -638,8 +644,7 @@ impl Engine {
     fn freeze_for_commit(&self, preview: &Preview) -> Result<Arc<VaultCtx>> {
         self.ensure_recovery_target()?;
         let ctx = self.ctx()?;
-        if ctx.generation != preview.generation || ctx.vault_id != preview.snapshot.source.vault_id
-        {
+        if ctx.generation != preview.generation || ctx.vault_id != preview.source.vault_id {
             return Err(EngineError::StalePreview);
         }
         if ctx
@@ -692,11 +697,12 @@ impl Engine {
         if s.seen_version != ctx.replica.version() {
             s.catch_up(&ctx.replica)?;
         }
-        let source = &preview.snapshot.source;
+        let source = &preview.source;
         let revision = SnapshotSource::new(ctx.vault_id, source.format, &s.applied, 0)?.revision;
-        if revision != preview.revision {
+        if revision != source.revision {
             return Err(Abort::Clean(EngineError::StalePreview));
         }
+        let snapshot = capture(s, &ctx.replica, source.taken_ms)?;
         let applied = s.applied.clone();
         let (quick_was_enabled, device_name) = {
             let store = ctx.replica.store();
@@ -723,7 +729,7 @@ impl Engine {
             stage: Stage::Staging,
             source_vault: ctx.vault_id.to_hex(),
             source_format: source.format,
-            revision: HEXLOWER.encode(&revision),
+            revision: HEXLOWER.encode(&source.revision),
             started_ms: now_ms(),
         });
         generation::save(&dir, &state)?;
@@ -745,7 +751,7 @@ impl Engine {
             }
             Abort::Clean(e)
         };
-        let staged = match self.build_generation(ctx, &preview, target, &device_name) {
+        let staged = match self.build_generation(ctx, &preview, &snapshot, target, &device_name) {
             Ok(staged) => staged,
             Err(Abort::Clean(e)) => return Err(roll_back(&mut state, e)),
             Err(other) => return Err(other),
@@ -810,9 +816,9 @@ impl Engine {
             new_vault_fingerprint: fingerprint(vault_id.as_bytes()),
             new_generation: target,
             archived_generation: ctx.generation,
-            warnings: warnings(&preview.snapshot, &replay),
+            warnings: warnings(&snapshot, &replay),
             replay,
-            devices_to_rejoin: must_rejoin(&source_devices(&preview.snapshot, &ctx.me))
+            devices_to_rejoin: must_rejoin(&source_devices(&snapshot, &ctx.me))
                 .map(|d| RecoveryDevice {
                     status: "mustRejoin".into(),
                     ..d.clone()
@@ -820,7 +826,7 @@ impl Engine {
                 .collect(),
             quick_unlock_was_enabled: quick_was_enabled,
         };
-        drop(preview);
+        drop(snapshot);
         info!(
             generation = target,
             archived = ctx.generation,
@@ -886,6 +892,7 @@ impl Engine {
         &self,
         ctx: &VaultCtx,
         preview: &Preview,
+        snapshot: &VaultSnapshot,
         target: u64,
         device_name: &str,
     ) -> std::result::Result<Staged, Abort> {
@@ -909,7 +916,7 @@ impl Engine {
             },
         )?;
         let vault_blob = keys::seal_vault_keys(
-            &preview.kek,
+            &*preview.kek.open()?,
             b"vault",
             &vault_id,
             &VaultKeys {
@@ -948,7 +955,7 @@ impl Engine {
             };
             // Transaction 2: this device's record (seq 2, Lamport 1), the replay (seq 3..,
             // Lamport 2..), the recovery record, the clock, the provenance and the vault id.
-            let plan = plan_replay(&preview.snapshot, &ReplayTarget::default())?;
+            let plan = plan_replay(snapshot, &ReplayTarget::default())?;
             let n = plan.len() as u64;
             let replay_through = 2 + n;
             let last_lamport = n + 2;
@@ -984,10 +991,10 @@ impl Engine {
                         lamport: last_lamport,
                         wall_ms: now,
                     },
-                    recovery: recovery_record(&preview.snapshot, &ctx.me, replay_through)?,
+                    recovery: recovery_record(snapshot, &ctx.me, replay_through)?,
                 },
             )?);
-            let archive = sealed_archive(&vk, &vault_id, &me, None, &preview.snapshot)?;
+            let archive = sealed_archive(&vk, &vault_id, &me, None, snapshot)?;
             store.append_batch_with_meta(
                 &ops,
                 now,
@@ -1030,8 +1037,15 @@ impl Engine {
             }
         }
         vk.zeroize();
-        let (replica, session, net) =
-            verify_generation(&path, vault_id, me, preview, &ds, replay.unresolved_bases)?;
+        let (replica, session, net) = verify_generation(
+            &path,
+            vault_id,
+            me,
+            &preview.kek,
+            snapshot,
+            &ds,
+            replay.unresolved_bases,
+        )?;
         Ok(Staged {
             vault_id,
             me,
@@ -1167,7 +1181,8 @@ fn verify_generation(
     path: &std::path::Path,
     vault_id: VaultId,
     me: DeviceId,
-    preview: &Preview,
+    kek: &ProtectedKey32,
+    snapshot: &VaultSnapshot,
     ds: &Key32,
     unresolved: usize,
 ) -> std::result::Result<Verified, Abort> {
@@ -1214,7 +1229,7 @@ fn verify_generation(
     if replica.view().devices().count() != 1 {
         return Err(failed("the roster is not this device's genesis alone"));
     }
-    let mut keys = keys::open_vault_keys(&preview.kek, b"vault", &vault_id, &me, &vault_blob)
+    let mut keys = keys::open_vault_keys(&*kek.open()?, b"vault", &vault_id, &me, &vault_blob)
         .map_err(|_| failed("the keys do not open with the password"))?;
     let (net_nk, net_noise) =
         keys::open_net(ds, &vault_id, &me, &net_blob).map_err(|_| failed("the network keys"))?;
@@ -1231,8 +1246,8 @@ fn verify_generation(
     if session.undecryptable != 0 || session.state.recoveries.len() != 1 {
         return Err(failed("the new vault's ops"));
     }
-    let again = capture(&session, &replica)?;
-    if let Some(what) = content_mismatch(&preview.snapshot, &again, unresolved) {
+    let again = capture(&session, &replica, snapshot.source.taken_ms)?;
+    if let Some(what) = content_mismatch(snapshot, &again, unresolved) {
         return Err(failed(&what));
     }
     Ok((replica, session, (keys.nk, keys.noise)))

@@ -1,4 +1,4 @@
-Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, see the two "Changes (2026-12-25)" sections; next: Session C, Tasks 10-14).
+Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, Session C: Task 10 done 2026-12-25; see the "Changes (2026-12-25)" sections; next: Tasks 11-14, then a review of Session C).
 
 # Plan: keep secret fields sealed in RAM while unlocked (KeePass-style), plus the remaining memory items
 
@@ -285,3 +285,21 @@ that no crate feature wipes; `VaultKeys` is passed by value at unlock and join, 
 
 Known and left as is: if `write_data` fails after `DeviceAdded` was appended, the device is listed but got no keys. No
 test makes opening a key fail; those paths were checked by reading only.
+
+## Changes (2026-12-25, Task 10)
+
+Done, with another design than the task text: nothing is kept sealed, because no copy is kept at all.
+
+- Recovery `Preview` holds the `SnapshotSource` (ids, revision, time) and no snapshot. `commit_blocking` captures it
+  again after the revision check, dated with the preview's `taken_ms`, before anything is written. An equal revision
+  means the same ops, so the same content. `lp_core::snapshot::seal` was not used: its 64 MiB cap would have been a new
+  limit for recovering a very large vault.
+- A survivor candidate names its source entry by item, key and `Stamp`; the import reads the value from the frozen
+  source. `verify_joined` reads the selected values from the source again and does not look at the ops that were
+  written, so a change lost while building them stops the import (tested with `Action::Tamper`).
+- `Preview.kek` and `Review.kek` are `ProtectedKey32`; the import's ops wipe on drop on every path.
+- `ItemView` wipes on drop, so its fields can no longer be moved out (`mem::take` in `export_items` and `lp-cli`).
+
+Known and left as is: if a later value fails to open, `items::view`, `export_items` and `VaultSnapshot::capture` drop
+the values they already opened without wiping them. No test makes the capture at commit time fail, or loses a folder or
+the rejoin record in an import; those paths were checked by reading only.

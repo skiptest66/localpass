@@ -1,6 +1,7 @@
 //! `lp` — LocalPass from the command line. Useful as a headless sync peer and
 //! for testing sync between machines before the GUI is involved.
 
+use std::mem::take;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -692,25 +693,25 @@ async fn main() -> Result<()> {
         } => {
             unlock(&cli, &engine)?;
             let id = resolve_id(&engine, id)?;
-            let v = engine.get_item(&id)?;
+            let mut v = engine.get_item(&id)?;
             let pw = match (pw, generate) {
                 (Some(p), _) => p.clone(),
                 (None, true) => generated(20, true)?,
                 (None, false) => bail!("give --password or --generate"),
             };
             engine.save_item(&ItemInput {
-                id: Some(v.id),
-                kind: v.kind,
-                title: v.title,
-                username: v.username,
+                id: Some(take(&mut v.id)),
+                kind: take(&mut v.kind),
+                title: take(&mut v.title),
+                username: take(&mut v.username),
                 password: pw,
-                urls: v.urls,
-                notes: v.notes,
-                totp: v.totp,
-                folder: v.folder,
+                urls: take(&mut v.urls),
+                notes: take(&mut v.notes),
+                totp: take(&mut v.totp),
+                folder: take(&mut v.folder),
                 favorite: v.favorite,
-                card: v.card,
-                custom: v.custom,
+                card: take(&mut v.card),
+                custom: take(&mut v.custom),
             })?;
             println!("password updated");
             sync_briefly(&engine).await;

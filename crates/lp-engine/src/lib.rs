@@ -300,10 +300,10 @@ pub(crate) struct Inner {
     memory_only_latch: AtomicBool,
     os_lock_pending_mem: AtomicBool,
     manual_pending_mem: AtomicBool,
-    /// The one pending recovery preview (its secrets are wiped on drop).
+    /// The one pending recovery preview (no vault value, `recovery.rs`).
     preview: Mutex<Option<recovery::Preview>>,
-    /// The one open survivor review (`survivor.rs`): its staged generation is rolled back and
-    /// its values wiped when it is dropped unused.
+    /// The one open survivor review (`survivor.rs`): its staged generation is rolled back
+    /// when it is dropped unused.
     survivor: Mutex<Option<survivor::Review>>,
     /// Serializes read-modify-write of the `generations` state file.
     generations: Mutex<()>,

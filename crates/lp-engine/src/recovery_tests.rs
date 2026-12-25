@@ -163,6 +163,8 @@ async fn recovery_replaces_identity_and_keys_and_keeps_every_value() {
     }
     assert!(json.contains("\"devicesThatMustRejoin\":1"), "{json}");
 
+    // So a commit that dated its own snapshot would record a later time.
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let mut events = phone.subscribe();
     let report = phone.recovery_commit(&preview.token).await.unwrap();
     assert_eq!((report.new_generation, report.archived_generation), (1, 0));
@@ -250,6 +252,7 @@ async fn recovery_replaces_identity_and_keys_and_keeps_every_value() {
             assert_eq!(r.source_vault, old.vault_id.as_bytes().to_vec());
             assert_eq!(r.source_device.as_bytes(), old.me.as_bytes());
             assert_eq!(r.revision, source.source.revision);
+            assert_eq!(r.taken_ms, preview.source.taken_ms);
             assert_eq!(r.baseline, source.source.version_vector);
             assert_eq!(r.replay_through, 2 + report.replay.ops as u64);
             assert_eq!(s.state.devices.len(), 1);

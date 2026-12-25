@@ -75,11 +75,11 @@ fn find(e: &Engine, title: &str) -> String {
 fn update_password(e: &Engine, id: &str, password: &str) {
     let v = e.get_item(id).unwrap();
     e.save_item(&ItemInput {
-        id: Some(v.id),
-        title: v.title,
-        username: v.username,
+        id: Some(v.id.clone()),
+        title: v.title.clone(),
+        username: v.username.clone(),
         password: password.into(),
-        urls: v.urls,
+        urls: v.urls.clone(),
         ..Default::default()
     })
     .unwrap();

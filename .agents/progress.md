@@ -10,16 +10,20 @@ Done:
   session, committed on top of a67c5db (not pushed). Details and differences: plan, "Changes (2026-12-25)".
 - 2026-12-25: Task 9 (`Unlocked.vk` wrapped) and the fixes from the independent review of Tasks 8-9 (nothing critical or
   high) done, checked by the main session, committed on top of a0e8542 (not pushed). Session B is complete.
-- Checks after the last code change: all steps of `scripts/verify` (740 Rust and 523 extension tests),
-  `cargo test -p lp-broker` (144) and `cargo clippy -p lp-core --target aarch64-linux-android -- -D warnings` pass (run by
-  the main session). `app/`: `bun run build` and `bun test` (55) passed on 2026-12-24, not re-run (no change there).
-  Not run: browser e2e, Android and Linux builds, CI, device checks.
+- 2026-12-25: Task 10 (no plaintext in an open recovery preview or survivor review, KEK protected, `ItemView` wiped) done,
+  checked by the main session, committed on top of a543f06 (not pushed). It keeps no copies instead of sealed ones: plan, last "Changes" section.
+- Checks after the last code change: all steps of `scripts/verify` (744 Rust and 523 extension tests) and
+  `cargo test -p lp-broker` (144) pass (run by the main session), but one extension test failed once (see "Flake").
+  `app/`: `bun run build` and `bun test` (55) passed on 2026-12-24, not re-run (no change there). Not run: browser e2e, Android and Linux builds, CI, device checks.
 - Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): about 200 ms plain, 1.0 s
   sealed on a loaded machine; 170-178 and 920-946 ms on a quieter one. Compare builds only in alternating runs: low
   memory (WSL) once tripled the numbers.
 In progress: nothing half-done.
-Next step: Session C, Task 10 (plaintext outside `VaultState`): read the plan's
-  Task 10 and "For Task 10" in its last "Changes" section, brief one Opus agent, check the diff, re-run the checks.
+Next step: Task 11 (copies on broker and UI paths; `lp-broker` server.rs, clients.rs, nmhost.rs and the app's
+  commands.rs): read the plan's Task 11, brief one Opus agent (medium effort), check the diff, re-run the checks. Then
+  Tasks 12-14 and a fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
+Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
+  alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
 Waiting on: owner device checks for 0.4.1 (below).
 Do not commit `audit/localpass-phase9-windows/` or its zip (transfer copy from 2026-11-19).
 Verify: scripts/verify && cargo test -p lp-broker && (cd app && bun run build && bun test)
@@ -36,4 +40,6 @@ Rules from the owner:
 - Agents: Opus at medium effort, at most two at once; main session briefs, checks, re-runs verify. Run coding agents
   one at a time when they share the cargo workspace (parallel verifies see each other's half-done edits).
 Flake seen once: lp-engine `snapshot_tests::source_devices_are_provenance_and_never_members` (left 0 right 1).
+Flake seen once (2026-12-25): one extension test of 523, name not recorded, while cargo was compiling beside it; six more
+  runs passed (three of them at the same time). Keep the whole output of `bun run test`, so the next one has a name.
 Gotcha: local makepkg keeps a mirror in packaging/arch/localpass/ (git-ignored); delete it after switching branches.

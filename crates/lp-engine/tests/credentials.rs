@@ -1050,7 +1050,7 @@ fn replacing_a_passkey_updates_and_clears_the_username_displayed_in_lists() {
     assert!(summary.favorite);
     let item = e.get_item(&first.item_id).unwrap();
     assert_eq!(item.notes, "Personal note");
-    assert!(item.passkey.unwrap().user_name.is_empty());
+    assert!(item.passkey.clone().unwrap().user_name.is_empty());
 }
 
 /// 9.3b: the session generation changes on every unlock and lock (and on leaving the vault), and

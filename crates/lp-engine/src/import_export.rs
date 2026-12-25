@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
+use std::mem::take;
 use std::path::Path;
 
 use lp_core::clock::OpTime;
@@ -577,14 +578,14 @@ impl Engine {
                 .filter(|i| i.text(keys::KIND) != Some("file"))
                 .filter(|i| with_passkeys || i.text(keys::KIND) != Some(kinds::PASSKEY))
                 .map(|i| {
-                    let v = items::view(&s.state, i)?;
+                    let mut v = items::view(&s.state, i)?;
                     Ok(ImportItem {
                         folder: v
                             .folder
                             .as_deref()
                             .and_then(|f| FolderId::parse(f).ok())
                             .and_then(|f| s.state.folder_name(&f).map(str::to_string)),
-                        card: v.card.map(|c| ImportCard {
+                        card: v.card.take().map(|c| ImportCard {
                             holder: c.holder,
                             brand: c.brand,
                             number: c.number,
@@ -595,7 +596,7 @@ impl Engine {
                         custom: if v.kind == kinds::PASSKEY {
                             passkey_export_fields(&s.state, i)?
                         } else {
-                            v.custom
+                            take(&mut v.custom)
                                 .into_iter()
                                 .map(|c| ImportField {
                                     label: c.label,
@@ -604,13 +605,13 @@ impl Engine {
                                 })
                                 .collect()
                         },
-                        kind: v.kind,
-                        title: v.title,
-                        username: v.username,
-                        password: v.password,
-                        urls: v.urls,
-                        notes: v.notes,
-                        totp: v.totp,
+                        kind: take(&mut v.kind),
+                        title: take(&mut v.title),
+                        username: take(&mut v.username),
+                        password: take(&mut v.password),
+                        urls: take(&mut v.urls),
+                        notes: take(&mut v.notes),
+                        totp: take(&mut v.totp),
                         favorite: v.favorite,
                     })
                 })

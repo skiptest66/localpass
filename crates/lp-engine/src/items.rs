@@ -246,6 +246,35 @@ pub struct ItemView {
     pub conflicts: Vec<ConflictView>,
 }
 
+impl ItemView {
+    fn wipe(&mut self) {
+        self.password.zeroize();
+        self.notes.zeroize();
+        self.totp.zeroize();
+        if let Some(card) = &mut self.card {
+            card.number.zeroize();
+            card.cvv.zeroize();
+        }
+        for c in &mut self.custom {
+            c.label.zeroize();
+            c.value.zeroize();
+        }
+        for h in &mut self.password_history {
+            h.value.zeroize();
+        }
+        for c in &mut self.conflicts {
+            c.current.value.zeroize();
+            c.alternatives.iter_mut().for_each(|a| a.value.zeroize());
+        }
+    }
+}
+
+impl Drop for ItemView {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryEntry {
@@ -919,5 +948,63 @@ pub(crate) fn matches(item: &ItemState, q: &ItemQuery) -> bool {
                     .and_then(FieldValue::as_list)
                     .is_some_and(|l| l.iter().any(|u| u.to_lowercase().contains(&needle)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wiping_an_item_view_clears_every_secret() {
+        let secret = || "canary".to_string();
+        let version = || ConflictValue {
+            op: "op".into(),
+            value: secret(),
+            set_ms: 1,
+            device: "Phone".into(),
+        };
+        let mut v = ItemView {
+            id: "id".into(),
+            kind: kinds::CARD.into(),
+            title: "Title".into(),
+            username: "alice".into(),
+            password: secret(),
+            urls: vec!["https://example.com".into()],
+            notes: secret(),
+            totp: secret(),
+            folder: None,
+            favorite: false,
+            trashed: false,
+            card: Some(CardFields {
+                number: secret(),
+                cvv: secret(),
+                ..Default::default()
+            }),
+            passkey: None,
+            custom: vec![CustomFieldData {
+                id: None,
+                label: secret(),
+                value: secret(),
+                hidden: true,
+            }],
+            created_ms: 1,
+            updated_ms: 1,
+            updated_by: "Phone".into(),
+            password_history: vec![HistoryEntry {
+                value: secret(),
+                set_ms: 1,
+                device: "Phone".into(),
+            }],
+            conflicts: vec![ConflictView {
+                field: keys::PASSWORD.into(),
+                current: version(),
+                alternatives: vec![version(), version()],
+            }],
+        };
+        assert_eq!(format!("{v:?}").matches("canary").count(), 11);
+        v.wipe();
+        assert!(!format!("{v:?}").contains("canary"), "{v:?}");
+        assert_eq!((v.title.as_str(), v.username.as_str()), ("Title", "alice"));
     }
 }

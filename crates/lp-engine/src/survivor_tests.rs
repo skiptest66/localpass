@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use lp_core::model::RejoinRecord;
+use lp_core::model::{MAX_DATA_OP_LEN, RejoinRecord};
 use lp_core::op::OpClass;
 use lp_sync::SyncError;
 
@@ -697,6 +697,125 @@ async fn a_failed_import_changes_nothing_here() {
         .unwrap();
     let all: Vec<String> = review.changes.iter().map(|c| c.id.clone()).collect();
     assert!(laptop.survivor_commit(&review.token, &all).await.is_err());
+    nothing_staged(ld.path(), 1);
+    assert_eq!(source_state(&laptop), before);
+    assert_eq!(laptop.get_item(&id).unwrap().username, "bob");
+    laptop.save_item(&login("Writable", "again")).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reloaded_source_session_still_imports_the_reviewed_values() {
+    let (pd, ld) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (phone, laptop, id) = recovered_pair(pd.path(), ld.path()).await;
+    // More than one entry per field, so the stamp has to pick the right one.
+    set_text(&laptop, &id, "password", "older-pw");
+    set_text(&laptop, &id, "password", "reviewed-pw");
+    let mut only_here = login("Only here", "only-1");
+    only_here.notes = "only note".into();
+    let only_here = laptop.save_item(&only_here).unwrap();
+    set_text(&laptop, &only_here, "password", "only-2");
+    // Together too large for one op.
+    let big = "n".repeat(MAX_DATA_OP_LEN * 3 / 5);
+    let long = laptop.save_item(&login("Long", "long-1")).unwrap();
+    set_text(&laptop, &long, "notes", &big);
+    set_text(&laptop, &long, "username", &big);
+    let review = laptop
+        .survivor_join(&invite(&phone).await, &[addr(&phone)], LPW, "Laptop")
+        .await
+        .unwrap();
+    // The engine itself reloads a session only when the roster changes or after a lock, and
+    // neither happens to a frozen vault that keeps its review: replace the session by hand.
+    laptop
+        .with_session(|s, ctx| {
+            let vk = s.vk.open()?;
+            *s = Unlocked::load(
+                &vk,
+                SigningKey::from_bytes(&s.sk.to_bytes()),
+                &ctx.replica,
+                OpClock::Logical(LamportClock::new(0)),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let all: Vec<String> = review.changes.iter().map(|c| c.id.clone()).collect();
+    laptop.survivor_commit(&review.token, &all).await.unwrap();
+    let mail = laptop.get_item(&id).unwrap();
+    assert_eq!(
+        (mail.username.as_str(), mail.password.as_str()),
+        ("bob", "reviewed-pw")
+    );
+    let only = laptop.get_item(&only_here).unwrap();
+    assert_eq!(
+        (only.password.as_str(), only.notes.as_str()),
+        ("only-2", "only note")
+    );
+    let long = laptop.get_item(&long).unwrap();
+    assert_eq!(long.password, "long-1");
+    assert!(long.notes == big && long.username == big);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reviewed_entry_that_is_gone_stops_the_import() {
+    let (pd, ld) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (phone, laptop, id) = recovered_pair(pd.path(), ld.path()).await;
+    let before = source_state(&laptop);
+    let review = laptop
+        .survivor_join(&invite(&phone).await, &[addr(&phone)], LPW, "Laptop")
+        .await
+        .unwrap();
+    // Nothing in the engine does this to a frozen vault.
+    let item = ItemId::parse(&id).unwrap();
+    let removed = laptop
+        .with_session(|s, _| {
+            let entries = s
+                .state
+                .items
+                .get_mut(&item)
+                .unwrap()
+                .fields
+                .get_mut("username");
+            Ok(entries.unwrap().pop().unwrap())
+        })
+        .unwrap();
+    let all: Vec<String> = review.changes.iter().map(|c| c.id.clone()).collect();
+    let err = laptop.survivor_commit(&review.token, &all).await;
+    assert!(
+        matches!(&err, Err(EngineError::Invalid(m)) if m.contains("no longer as reviewed")),
+        "{err:?}"
+    );
+    nothing_staged(ld.path(), 1);
+    assert_eq!(source_state(&laptop), before);
+    laptop
+        .with_session(|s, _| {
+            let fields = &mut s.state.items.get_mut(&item).unwrap().fields;
+            fields.get_mut("username").unwrap().push(removed);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(laptop.get_item(&id).unwrap().username, "bob");
+    laptop.save_item(&login("Writable", "again")).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selected_change_that_does_not_reach_the_new_vault_stops_the_import() {
+    let (pd, ld) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (phone, laptop, id) = recovered_pair(pd.path(), ld.path()).await;
+    let before = source_state(&laptop);
+    laptop.set_recovery_hooks(Hooks {
+        at: Some((Step::BeforeVerify, Action::Tamper)),
+        ..Default::default()
+    });
+    let review = laptop
+        .survivor_join(&invite(&phone).await, &[addr(&phone)], LPW, "Laptop")
+        .await
+        .unwrap();
+    let username = format!("field:{id}:username");
+    let err = laptop.survivor_commit(&review.token, &[username]).await;
+    let lost = format!("survivor check failed: field username of item {id}");
+    assert!(
+        matches!(&err, Err(EngineError::Invalid(m)) if *m == lost),
+        "{err:?}"
+    );
     nothing_staged(ld.path(), 1);
     assert_eq!(source_state(&laptop), before);
     assert_eq!(laptop.get_item(&id).unwrap().username, "bob");

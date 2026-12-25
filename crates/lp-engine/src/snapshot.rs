@@ -125,8 +125,8 @@ pub(crate) fn sign_replay(
 }
 
 /// `s`'s whole state as a snapshot of the vault behind `replica` (whose log `s` was built
-/// from). Writes nothing.
-pub(crate) fn capture(s: &Unlocked, replica: &Replica) -> Result<VaultSnapshot> {
+/// from), dated `taken_ms`. Writes nothing.
+pub(crate) fn capture(s: &Unlocked, replica: &Replica, taken_ms: u64) -> Result<VaultSnapshot> {
     let version = replica.op_version();
     let format = match version {
         OpVersion::V1 => LEGACY_VAULT_FORMAT,
@@ -147,7 +147,7 @@ pub(crate) fn capture(s: &Unlocked, replica: &Replica) -> Result<VaultSnapshot> 
         .collect();
     let provenance = Provenance::capture(&s.state.devices, &roster, &replica.view());
     // `applied` is exactly what the state was built from.
-    let source = SnapshotSource::new(replica.vault_id(), format, &s.applied, now_ms())?;
+    let source = SnapshotSource::new(replica.vault_id(), format, &s.applied, taken_ms)?;
     Ok(VaultSnapshot::capture(
         &s.state,
         source,
@@ -163,7 +163,7 @@ impl Engine {
     pub(crate) fn snapshot(&self) -> Result<VaultSnapshot> {
         let ctx = self.ctx()?;
         ctx.format.check_readable()?;
-        self.with_ctx_session(&ctx, |s, ctx| capture(s, &ctx.replica))
+        self.with_ctx_session(&ctx, |s, ctx| capture(s, &ctx.replica, now_ms()))
     }
 
     /// Replays `snapshot` into this vault: item and folder ids, every field's values in their
