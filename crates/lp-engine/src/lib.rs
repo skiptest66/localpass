@@ -1679,6 +1679,8 @@ impl Engine {
             engine: Arc::downgrade(&self.inner),
         });
         sync.start_invite(code.clone(), handler)?;
+        // Requests of the invite this one replaced. Nobody has the new code yet.
+        self.refuse_pending_approvals();
         let addrs: Vec<String> = sync
             .listen_addrs()
             .iter()
@@ -1735,10 +1737,11 @@ impl Engine {
             let grant = grant.ok_or(EngineError::PasswordCheckExpired)?;
             self.check_grant(&grant, GrantPurpose::ApproveJoin(request_id))?;
         }
-        if let Some((tx, _)) = approvals.remove(&request_id) {
-            let _ = tx.send(approve);
-        }
-        Ok(())
+        // Nobody listens any more when the attempt has ended meanwhile (timed out, invite closed).
+        approvals
+            .remove(&request_id)
+            .and_then(|(tx, _)| tx.send(approve).ok())
+            .ok_or_else(|| EngineError::NotFound("pairing request".into()))
     }
 
     /// Registers a join request for the user's answer; also returns the session generation it

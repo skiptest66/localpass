@@ -411,4 +411,16 @@ or medium. Its five README points are fixed. Three low findings in pairing, chec
   for approval, about 15 s for a host that connects and sends nothing. Older than a0f1265.
 - An old attempt that ends as declined sends no event when a newer invite is open. No way to reach this in the UI is known.
 
-Ending the running attempt when an invite is cancelled or replaced would fix the first two.
+The first two were fixed the same day (approved by the owner). Cancelling or replacing an invite, and stopping sync, now ends
+every attempt that began under it, up to and including the wait for approval. An attempt whose approval was given runs on:
+`DeviceAdded` is written by then, and the device would never get its keys. Expiry ends nothing. Each invite has its own
+one-attempt slot. `invite_respond` returns an error for a request that has ended. An independent review of the fix found
+nothing critical, high or medium; its point about stopping sync is included.
+
+Known and left as is:
+
+- If the approval dialog is open when the invite expires (5 minutes), the "invite expired" event closes the dialog and the
+  new device is refused. Older than these fixes.
+- Replacing an invite sends no event for the old request, so its dialog would stay; approving there gives an error. No way to
+  reach this in the UI is known.
+- A cancel in the very instant `approve` is called can come too late: with `lp invite --yes` the device is then added.

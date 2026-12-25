@@ -807,3 +807,18 @@ async fn legacy_revoked_device_is_refused_everywhere() {
         );
     }
 }
+
+/// Answering a join request whose attempt has already ended fails and leaves nothing behind.
+#[test]
+fn answering_an_ended_join_request_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), CURRENT_VAULT_FORMAT);
+    e.create_vault(PW, "Phone").unwrap();
+    let (tx, rx) = oneshot::channel();
+    let request = (tx, e.session_generation());
+    e.inner.approvals.lock().unwrap().insert(1, request);
+    drop(rx);
+    let r = e.invite_respond(1, false, None);
+    assert!(matches!(r, Err(EngineError::NotFound(_))), "{r:?}");
+    assert!(e.inner.approvals.lock().unwrap().is_empty());
+}

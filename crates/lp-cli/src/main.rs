@@ -487,7 +487,10 @@ async fn wait_ctrl_c(cli: &Cli, engine: &Engine, until_paired: bool) -> Result<(
                     } else {
                         None
                     };
-                    engine.invite_respond(req.request_id, grant.is_some(), grant)?;
+                    // Fails when the request ended while the user was typing.
+                    if let Err(e) = engine.invite_respond(req.request_id, grant.is_some(), grant) {
+                        println!("{e}");
+                    }
                 }
                 Ok(ev) => {
                     print_event(&ev);

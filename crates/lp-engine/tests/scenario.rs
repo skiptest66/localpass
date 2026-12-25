@@ -912,6 +912,55 @@ async fn approving_a_join_needs_a_grant_for_that_request_in_that_session() {
     assert_eq!(phone.devices().unwrap().len(), 2);
 }
 
+/// A join request whose invite was cancelled or replaced can no longer be approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_of_a_closed_invite_cannot_be_approved() {
+    let pd = tempfile::tempdir().unwrap();
+    let phone = open_engine(pd.path(), false);
+    phone.create_vault("phone master pw", "Phone").unwrap();
+    phone.start_sync().await.unwrap();
+    for replaced in [false, true] {
+        let jd = tempfile::tempdir().unwrap();
+        let (task, id) = pending_join(&phone, jd.path()).await;
+        let grant = phone
+            .confirm_password("phone master pw", GrantPurpose::ApproveJoin(id))
+            .unwrap();
+        if replaced {
+            phone.invite_start().unwrap();
+        } else {
+            phone.invite_cancel();
+        }
+        let r = phone.invite_respond(id, true, Some(grant));
+        assert!(matches!(r, Err(EngineError::NotFound(_))), "{r:?}");
+        let joined = tokio::time::timeout(Duration::from_secs(10), task).await;
+        assert!(joined.expect("in time").unwrap().is_err());
+        assert_eq!(phone.devices().unwrap().len(), 1, "no DeviceAdded");
+    }
+}
+
+/// Stopping sync withdraws a pending join request, so it does not hold up a recovery preview (which
+/// waits for running sessions) and cannot be approved afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_join_request_ends_when_a_recovery_preview_stops_sync() {
+    let (pd, jd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = open_engine(pd.path(), false);
+    let pw = "phone master pw";
+    phone.create_vault(pw, "Phone").unwrap();
+    phone.start_sync().await.unwrap();
+    let (task, id) = pending_join(&phone, jd.path()).await;
+    let grant = phone
+        .confirm_password(pw, GrantPurpose::ApproveJoin(id))
+        .unwrap();
+
+    let preview = phone.recovery_preview(pw).await.unwrap();
+    let r = phone.invite_respond(id, true, Some(grant));
+    assert!(matches!(r, Err(EngineError::NotFound(_))), "{r:?}");
+    let joined = tokio::time::timeout(Duration::from_secs(10), task).await;
+    assert!(joined.expect("in time").unwrap().is_err());
+    assert_eq!(phone.devices().unwrap().len(), 1, "no DeviceAdded");
+    phone.recovery_cancel(&preview.token).unwrap();
+}
+
 /// Issue #5: B leaves (deletes its local vault) and joins A again from scratch with the same
 /// name. A lists both identities, told apart as older/newer, and can hide the old one on this
 /// device only; the new identity stays active and keeps syncing.

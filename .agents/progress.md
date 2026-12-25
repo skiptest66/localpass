@@ -28,12 +28,11 @@ Done:
 - 2026-12-25: Task 14: README "Security notes and limits" has two new bullets (memory while unlocked, crash dumps), checked
   against the code by the main session, committed on top of ff3c024. The follow-up issue, created after the owner's OK:
   https://github.com/skiptest66/localpass/issues/10 (protect the in-RAM keys on Linux and Android).
-- 2026-12-25: independent review of Tasks 10-14 and a0f1265: nothing critical, high or medium. README points fixed; three low
-  pairing findings are open: plan, "Changes (2026-12-25, Task 14 and the review of Tasks 10-14)".
-In progress: nothing half-done. Not pushed: 56a3bb0, a0f1265, ff3c024 and the Task 14 commit (push only when the owner asks;
-  then look at CI on PR #9).
-Next step: the pairing fix the owner approved 2026-12-25 (end the running attempt when its invite is cancelled or replaced:
-  `crates/lp-sync/src/service.rs`, `start_invite`, `cancel_invite`, `handle_pairing`); then the device checks below.
+- 2026-12-25: independent review of Tasks 10-14 and a0f1265: nothing critical, high or medium. README points fixed. Two
+  of three low pairing findings fixed too (an attempt ends when its invite is cancelled or replaced, or sync stops): plan, "Changes (2026-12-25, Task 14 and the review of Tasks 10-14)".
+In progress: nothing half-done. Everything up to the pairing fix was pushed on 2026-12-25; look at CI on PR #9.
+Next step: the device checks below. Optional, owner to decide: the approval dialog closes when the invite expires under it
+  (plan, last section).
 Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
   alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
 Waiting on: owner device checks for 0.4.1 (below). Owner: turn "start at login" on again in the installed LocalPass.
