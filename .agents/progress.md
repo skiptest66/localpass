@@ -25,18 +25,15 @@ Done:
 - Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): about 200 ms plain, 1.0 s
   sealed on a loaded machine; 170-178 and 920-946 ms on a quieter one. Compare builds only in alternating runs: low
   memory (WSL) once tripled the numbers.
-In progress: nothing half-done. Not pushed: 56a3bb0, a0f1265 and the commit with this note (push only when the owner asks; then
-  look at CI on PR #9).
-Next step: Task 14, in a fresh chat (the owner says "start Task 14"). It changes only `README.md`, "Security notes and limits":
-1. Read the plan's "Task 14" and the four "For Task 14" notes: `rg -n "Task 14" docs/plans/2026-12-21-sealed-secret-fields.md`.
-   Read the README section first: correct what it already says, do not repeat it. Keep it short and for users.
-2. Differs from the task text: Linux release builds do not disable core dumps, they keep the memory out of them
-   (`coredump_filter` 0; measured 2026-12-25: registers and the kernel's vdso pages stay).
-3. An agent writes the text (owner's agent rule below; the plan's "[haiku]" is older); the main session checks each claim against
-   the code.
-4. Show the owner the text of the GitHub issue "Protect the in-RAM sealing key and vault key on Linux and Android" and create it
-   with `gh issue create` only after their OK. Link it here.
-5. Then a fresh, read-only review of Tasks 10-14 (commits e0c4d04^..HEAD), a0f1265 (pairing fix in lp-sync, outside the plan) included.
+- 2026-12-25: Task 14: README "Security notes and limits" has two new bullets (memory while unlocked, crash dumps), checked
+  against the code by the main session, committed on top of ff3c024. The follow-up issue, created after the owner's OK:
+  https://github.com/skiptest66/localpass/issues/10 (protect the in-RAM keys on Linux and Android).
+- 2026-12-25: independent review of Tasks 10-14 and a0f1265: nothing critical, high or medium. README points fixed; three low
+  pairing findings are open: plan, "Changes (2026-12-25, Task 14 and the review of Tasks 10-14)".
+In progress: nothing half-done. Not pushed: 56a3bb0, a0f1265, ff3c024 and the Task 14 commit (push only when the owner asks;
+  then look at CI on PR #9).
+Next step: the pairing fix the owner approved 2026-12-25 (end the running attempt when its invite is cancelled or replaced:
+  `crates/lp-sync/src/service.rs`, `start_invite`, `cancel_invite`, `handle_pairing`); then the device checks below.
 Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
   alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
 Waiting on: owner device checks for 0.4.1 (below). Owner: turn "start at login" on again in the installed LocalPass.

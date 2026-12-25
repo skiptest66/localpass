@@ -494,6 +494,45 @@ notification.
   logins saved for another site, **Replace?**) stop web pages and programs that
   were never paired. They do not stop a program that already has your user's
   access. Keep your PC free of untrusted software and your Windows account locked.
+- **What is in memory while the vault is unlocked.** The measures below reduce
+  what a crash dump or a copy of the app's memory shows. They do not stop a
+  program that already runs as you.
+  - Passwords, 2FA secrets, card numbers and security codes, passkey private
+    keys, notes and custom fields stay encrypted in memory, with their earlier
+    and conflicting versions. LocalPass opens one when it is needed, for example
+    to show, copy or fill it. Unlocking, importing, exporting and recovery handle
+    many of them unencrypted for a short time. Search does not look in notes or
+    custom fields.
+  - Everything else is readable, for example titles, user names, website
+    addresses, folder names, a card's holder, brand, expiry date and last four
+    digits, and a passkey's website and account name.
+  - The keys for this are in the app's memory too. On Windows, they and the vault
+    key are also encrypted by Windows (CryptProtectMemory) except while in use,
+    but code running inside the LocalPass process can undo that. Linux and
+    Android have no such extra step yet: there the keys are in ordinary memory.
+    The device's signing key is in ordinary memory while the vault is unlocked,
+    on Windows too.
+  - Some copies are out of LocalPass's reach: the master password you type and
+    the values you see or type pass through the app's web view, copied values
+    through the system clipboard, and on Android some pass through Java text that
+    cannot be wiped. The system and libraries LocalPass uses can keep copies too.
+    On every lock the app's page reloads and lets go of its old memory. That does
+    not wipe it, and the web view decides when it is really freed.
+  - Sync also runs while the vault is locked, so the vault's network key and this
+    device's connection key (Noise) stay in ordinary memory then. They do not
+    decrypt your items. The vault key and the device's signing key are only kept
+    while the vault is unlocked.
+  - The pairing secrets of paired browsers and of the Windows passkey provider
+    stay in ordinary memory as long as the app runs, locked or not. LocalPass
+    uses them to recognize those programs when they connect.
+- **Crash dumps.** Release builds of the app keep most of its memory out of
+  automatic crash dumps on Windows and Linux. Windows error reports leave out the
+  heap, where vault data is kept, but can contain thread stacks and processor
+  registers, and so a value that was in use. On Linux a core dump can still be
+  written, without the app's memory but with the processor registers. Not covered:
+  Android, the web view's own processes on Windows (WebView2), the helper that
+  browsers start, the Windows passkey provider, the `lp` command-line tool, and
+  dumps that someone takes on purpose.
 - Office and guest networks often block device-to-device traffic or multicast.
   Use "Connect by address" or a phone hotspot. `lp doctor` shows what is blocked.
 - Windows Firewall asks to allow LocalPass the first time it listens. Allow it

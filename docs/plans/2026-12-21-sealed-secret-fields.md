@@ -1,4 +1,4 @@
-Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, Session C: Tasks 10-13 done 2026-12-25; see the "Changes (2026-12-25)" sections; next: Task 14, then a review of Session C).
+Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, Session C: Tasks 10-14 and their review done 2026-12-25; see the "Changes (2026-12-25)" sections; open: the owner's device checks).
 
 # Plan: keep secret fields sealed in RAM while unlocked (KeePass-style), plus the remaining memory items
 
@@ -392,3 +392,23 @@ For Task 14 (README limits): a reload lets the page's old memory go, it does not
 to WebView2, WebKitGTK or Android WebView.
 
 Fixed 2026-12-25: a profile instance no longer touches autostart.
+
+## Changes (2026-12-25, Task 14 and the review of Tasks 10-14)
+
+Task 14 done: two new bullets in the README's "Security notes and limits" (memory while unlocked, crash dumps). The issue
+is https://github.com/skiptest66/localpass/issues/10. Differences from the task text, because the code differs:
+
+- Linux release builds can still write a core dump; it leaves out the app's memory, not the registers.
+- Only the network key and the Noise key stay in memory while locked. The signing key is dropped on lock.
+
+The independent review (e0c4d04^..ff3c024, with the pairing fix a0f1265, and the README text) found nothing critical, high
+or medium. Its five README points are fixed. Three low findings in pairing, checked in the code and not fixed:
+
+- An attempt that began under an invite the user then cancelled or replaced can still ask for approval, because
+  `invite_cancel` refuses only requests already waiting. The joiner had the right code, and approving still needs the
+  master password; only `lp invite --yes` asks nobody. Older than a0f1265.
+- A new invite cannot be used while an older attempt still runs (`pairing.try_lock()`): up to 175 s when that one waits
+  for approval, about 15 s for a host that connects and sends nothing. Older than a0f1265.
+- An old attempt that ends as declined sends no event when a newer invite is open. No way to reach this in the UI is known.
+
+Ending the running attempt when an invite is cancelled or replaced would fix the first two.
