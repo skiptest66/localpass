@@ -136,14 +136,17 @@ fn pretty_name(raw: &str) -> Option<String> {
     Some(first.to_uppercase().collect::<String>() + c.as_str())
 }
 
-/// Settings with `start_at_login` reflecting the real OS autostart state.
+/// Settings with `start_at_login` reflecting the real OS autostart state. Always off in a profile:
+/// all profiles share the entry's name, and the entry would start the real profile.
 fn effective_settings(app: &AppHandle, state: &AppState) -> Settings {
     #[allow(unused_mut)]
     let mut s = state.settings();
     #[cfg(desktop)]
     {
         use tauri_plugin_autostart::ManagerExt;
-        if let Ok(enabled) = app.autolaunch().is_enabled() {
+        if crate::profile().is_some() {
+            s.start_at_login = false;
+        } else if let Ok(enabled) = app.autolaunch().is_enabled() {
             s.start_at_login = enabled;
         }
     }
@@ -1005,8 +1008,9 @@ pub fn save_settings(
     state: State<'_, AppState>,
     settings: Settings,
 ) -> CmdResult<()> {
+    // A profile never touches the real app's entry (see `effective_settings`).
     #[cfg(desktop)]
-    {
+    if crate::profile().is_none() {
         use tauri_plugin_autostart::ManagerExt;
         let autolaunch = app.autolaunch();
         let enabled = autolaunch.is_enabled().unwrap_or(false);

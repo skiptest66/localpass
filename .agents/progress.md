@@ -2,7 +2,7 @@
 Goal: keep secret fields sealed in RAM while unlocked (plus remaining memory items), on branch `0.4.1`; release only on request.
 Plan: docs/plans/2026-12-21-sealed-secret-fields.md (approved 2026-12-21; read its "Changes" sections first)
 Done:
-- Tasks 0-7 committed as 88eeb2a (local, not pushed; a5381b4 is not pushed either). Secret fields, notes, custom
+- Tasks 0-7 committed as 88eeb2a (pushed, like a5381b4). Secret fields, notes, custom
   fields and their history are sealed in RAM; every reader goes through the `VaultState` accessors.
 - 2026-12-24: independent review of Tasks 6-7: no critical or high; 1 medium and 4 low findings fixed. The fixes are
   committed as a67c5db. What was fixed and what was left as is: plan, "Changes (2026-12-24)".
@@ -28,17 +28,20 @@ Done:
   sealed on a loaded machine; 170-178 and 920-946 ms on a quieter one. Compare builds only in alternating runs: low
   memory (WSL) once tripled the numbers.
 In progress: nothing half-done. Tasks 0-13 were pushed to `0.4.1` on 2026-12-25 (look at CI on PR #9).
-Next step: the Linux session below, then Task 14 and a fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
+Next step: the Linux session below (the owner says "run the Linux checks"; write its results here, commit only when asked), then Task 14 and a fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
 Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
   alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
 Waiting on: owner device checks for 0.4.1 (below). Owner: turn "start at login" on again in the installed LocalPass.
   The first `e2e/app-recovery.ts` run on 2026-12-25 (14:30) removed its autostart entry from the Run key.
-Gotcha: `e2e/app-recovery.ts` removes that entry whenever it exists (all profiles share the name `LocalPass`; onboarding
-  with "Sync in the background" off disables it). Fix this before running it again with autostart on.
+  Fixed 2026-12-25 (committed on top of 272515d): an instance with `LOCALPASS_PROFILE` never touches autostart,
+  so the e2e scripts are safe with autostart on. Checked by the main session: fmt, clippy, `cargo test -p localpass`
+  (72), extension tests (523), both app e2e scripts.
 Do not commit `audit/localpass-phase9-windows/` or its zip (transfer copy from 2026-11-19).
 Verify: scripts/verify && cargo test -p lp-broker && (cd app && bun run build && bun test)
 
-Still open from 0.4.1 (PR #9 draft, CI green on 0eacf21, the last pushed commit; issues #2 #4 #5 #6 #7 close on merge):
+Still open from 0.4.1 (PR #9 draft, last pushed commit 272515d: Linux, Windows and web jobs green, the
+advisory job failed on RUSTSEC-2026-0717 (tao 0.37.1), fixed by tao 0.37.3, pushed right after; issues #2 #4 #5 #6 #7 close
+on merge):
 - Owner device checks: Windows #2 Cancel with a browser waiting, #6 password after Hello for export/approve/quick
   unlock, #4 reboot / Fast Startup / sign-out / Win+L setting / "Lock and require password" / in-memory mode;
   Android clippy for aarch64, fingerprint + reboot/screen-off password, `e2e/android.ts`; Linux Devices hide/unhide,

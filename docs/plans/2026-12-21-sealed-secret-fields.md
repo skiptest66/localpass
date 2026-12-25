@@ -390,3 +390,5 @@ entry name, and onboarding with "Sync in the background" off removes it.
 
 For Task 14 (README limits): a reload lets the page's old memory go, it does not wipe it. When it is really freed is up
 to WebView2, WebKitGTK or Android WebView.
+
+Fixed 2026-12-25: a profile instance no longer touches autostart.

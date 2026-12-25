@@ -229,15 +229,23 @@ fn ui_event(ev: EngineEvent) -> Option<UiEvent> {
     })
 }
 
+/// The profile named by `LOCALPASS_PROFILE`, if any; `None` is the real app.
+pub(crate) fn profile() -> Option<String> {
+    std::env::var("LOCALPASS_PROFILE")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
 fn data_dir(app: &AppHandle) -> PathBuf {
     #[cfg(target_os = "android")]
     if let Some((dir, _)) = android::boot() {
         return dir;
     }
     let base = app.path().app_data_dir().expect("app data dir");
-    match std::env::var("LOCALPASS_PROFILE") {
-        Ok(p) if !p.trim().is_empty() => base.join("profiles").join(p.trim()),
-        _ => base,
+    match profile() {
+        Some(p) => base.join("profiles").join(p),
+        None => base,
     }
 }
 
@@ -247,12 +255,8 @@ fn data_dir(app: &AppHandle) -> PathBuf {
 fn local_protector(dir: &std::path::Path) -> std::sync::Arc<dyn lp_engine::LocalProtect> {
     #[cfg(target_os = "linux")]
     {
-        let profile = std::env::var("LOCALPASS_PROFILE")
-            .ok()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
         std::sync::Arc::new(lp_engine::KeyedProtector::new(
-            lp_engine::SecretServiceKeys::new(profile.as_deref())
+            lp_engine::SecretServiceKeys::new(profile().as_deref())
                 .guarding([dir.join("device.key"), dir.join("broker-clients.bin")]),
         ))
     }
@@ -687,14 +691,11 @@ pub fn run() {
         keep_memory_out_of_crash_dumps();
     }
 
-    let profile = std::env::var("LOCALPASS_PROFILE")
-        .ok()
-        .filter(|p| !p.trim().is_empty());
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
     {
         // Separate dev profiles may run side by side; the real app is single-instance.
-        if profile.is_none() {
+        if profile().is_none() {
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
                 show_main_for_user(app)
             }));
@@ -704,7 +705,6 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ));
     }
-    let _ = &profile;
     #[cfg(target_os = "android")]
     {
         builder = builder

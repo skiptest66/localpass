@@ -15,8 +15,8 @@
 //
 // Every app runs with its own profile (LOCALPASS_PROFILE) and WebView2 folder, every `lp` with a
 // temporary --data-dir; LP_APP_EXE / LP_CLI_EXE name other builds. The script never touches your
-// LocalPass profile, installed app, browser keys or autostart (the onboarding switch "Sync in the
-// background" is turned off, and the Run key is compared before and after). Everything it creates is
+// LocalPass profile, installed app, browser keys or autostart (an app with a profile
+// leaves autostart alone, and the Run key is compared before and after). Everything it creates is
 // removed at the end, also after a failure.
 
 import { join } from "node:path";
@@ -80,7 +80,7 @@ class Cli {
 // ---- helpers over the UI ----
 
 async function onboardingSwitchOff(ui: AppUi) {
-  await ui.clickLabeled("Sync in the background"); // default on: it would write the Run key of the owner's account
+  await ui.clickLabeled("Sync in the background"); // default on; an app without the profile rule would write the owner's Run key
   const on = await ui.eval<string>(`document.querySelector('[role=switch]').getAttribute('aria-checked')`);
   if (on !== "false") throw new Error("could not turn the autostart switch off");
 }
@@ -143,6 +143,15 @@ async function scenarioA() {
     await ui.clickButton("Create vault");
     await waitForVault(ui);
     check("A: onboarding created the vault", true);
+
+    // This profile must never touch the owner's autostart entry: all profiles share its name.
+    const runKeyNow = runKey();
+    for (const startAtLogin of [true, false]) {
+      const settings = await ui.invoke<{ startAtLogin: boolean }>("get_settings");
+      await ui.invoke("save_settings", { settings: { ...settings, startAtLogin } });
+      const shown = (await ui.invoke<{ startAtLogin: boolean }>("get_settings")).startAtLogin;
+      check(`A: saving "start at login" ${startAtLogin} in a profile leaves the Run key alone and stays off`, runKey() === runKeyNow && !shown);
+    }
 
     await ui.invoke("save_item", { input: { title: "Recovery login", username: "alice", password: "alice-secret", urls: ["https://example.com"] } });
     await ui.waitForText("Recovery login");

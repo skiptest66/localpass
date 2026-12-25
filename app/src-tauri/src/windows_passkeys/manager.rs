@@ -173,10 +173,7 @@ impl Manager {
 /// path of an existing set-up, and starts following the vault for the credential cache.
 pub fn start(app: &AppHandle, engine: Engine) {
     let identity = Identity::current();
-    let profile = std::env::var("LOCALPASS_PROFILE")
-        .ok()
-        .filter(|p| !p.trim().is_empty());
-    if profile.is_some() && identity.is_shipped() {
+    if crate::profile().is_some() && identity.is_shipped() {
         // A development profile must not change the machine-wide registration.
         debug!("windows passkeys: not offered in a development profile");
         return;
