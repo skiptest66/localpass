@@ -1,5 +1,5 @@
 # 0003: Notes and custom fields are sealed in RAM; notes are not searched
-Date: 2026-12-21 · Status: draft (owner to review)
+Date: 2026-12-21 · Status: accepted (owner, 2026-12-25)
 
 Context: plan docs/plans/2026-12-21-sealed-secret-fields.md keeps secret values sealed in RAM while unlocked
 (`lp_core::sealed::should_seal`). Notes are not in `keys::is_secret`, but the UI treats them as reveal-only, and

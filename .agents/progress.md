@@ -30,13 +30,13 @@ Done:
   https://github.com/skiptest66/localpass/issues/10 (protect the in-RAM keys on Linux and Android).
 - 2026-12-25: independent review of Tasks 10-14 and a0f1265: nothing critical, high or medium. README points fixed. Two
   of three low pairing findings fixed too (an attempt ends when its invite is cancelled or replaced, or sync stops): plan, "Changes (2026-12-25, Task 14 and the review of Tasks 10-14)".
-In progress: nothing half-done. Everything up to the pairing fix was pushed on 2026-12-25; look at CI on PR #9.
-Next step: the device checks below. Optional, owner to decide: the approval dialog closes when the invite expires under it
-  (plan, last section).
+In progress: nothing half-done. CI on PR #9 is green at 05086ff; the commits after it are docs only and not pushed.
+Next step: **`docs/plans/2026-12-25-finish-and-release-0-4-1.md`** (approved 2026-12-25, in progress; Task 0 done), Task 1: three Windows fixes, Android on the emulator, release.
+  Optional, owner to decide, not in that plan: the approval dialog closes when the invite expires under it (sealed plan, last section).
 Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
   alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
-Waiting on: owner device checks for 0.4.1 (below). Owner: turn "start at login" on again in the installed LocalPass.
-  The first `e2e/app-recovery.ts` run on 2026-12-25 (14:30) removed its autostart entry from the Run key.
+Waiting on: nothing. The plan needs the owner twice (Windows Hello check, Publish).
+Autostart: the first `e2e/app-recovery.ts` run on 2026-12-25 removed the installed app's Run key entry; the owner turned it on again.
   Fixed 2026-12-25 (committed on top of 272515d): an instance with `LOCALPASS_PROFILE` never touches autostart,
   so the e2e scripts are safe with autostart on. Checked by the main session: fmt, clippy, `cargo test -p localpass`
   (72), extension tests (523), both app e2e scripts.
@@ -47,8 +47,8 @@ Still open from 0.4.1 (PR #9 draft, last pushed commit 272515d: Linux, Windows a
 advisory job failed on RUSTSEC-2026-0717 (tao 0.37.1), fixed by tao 0.37.3, pushed right after; issues #2 #4 #5 #6 #7 close
 on merge):
 - Owner device checks: Windows done (see "Results of the Windows session"). Left:
-  Android clippy for aarch64, fingerprint + reboot/screen-off password, `e2e/android.ts`. The Linux ones are done (below). Then set plan statuses in docs/plans/README.md.
-- Owner to review decisions 0002 (quick-unlock password rules) and 0003 (notes sealed, out of search; draft).
+  fingerprint + reboot/screen-off password and `e2e/android.ts`, on the emulator only (owner, 2026-12-25: no real phone). Android clippy
+  for aarch64 passes at 05086ff. The Linux ones are done (below). Then set plan statuses in docs/plans/README.md.
 Results of the Windows session (2026-12-25, Windows 11, at 05086ff, debug build, throwaway profiles; the installed 0.4.0 and its
 vault were not used, the Chrome and Edge keys were put back):
 - #2: Cancel, Esc and the window's X end a waiting browser unlock (real app, headless Chrome); vault stays locked, a later unlock
@@ -61,7 +61,7 @@ vault were not used, the Chrome and Edge keys were put back):
 - `e2e/app.ts`, `app-pairing.ts`, `app-recovery.ts` pass.
 - #4 reboot (real): Hello refused with the reason "boot", allowed again after the password. A sign-out without a reboot was not
   tested. Fast Startup cannot run on this PC (hibernation is off). The test vault and its Hello key were removed.
-Found on Windows, not fixed, owner to decide:
+Found on Windows, to be fixed (Tasks 1 and 2 of the plan above):
 - After a wrong Hello PIN the dialog comes back behind the window (owner saw it). `focus_hello_dialog` (`hello.rs`) raises only the
   first dialog it sees; that a new window opens after a wrong PIN is likely, not measured. Old code (same in 0.4.0).
 - Backup password: under 8 characters "Save backup..." is only greyed out, with no hint (`Settings.tsx`, `BackupModal`). The change
