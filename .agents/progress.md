@@ -1,31 +1,24 @@
-# Progress (updated 2026-12-21)
+# Progress (updated 2026-12-24)
 Goal: keep secret fields sealed in RAM while unlocked (plus remaining memory items), on branch `0.4.1`; release only on request.
-Plan: docs/plans/2026-12-21-sealed-secret-fields.md (approved 2026-12-21; 3 sessions; read its "Changes" section first)
-Done this session (all uncommitted, `scripts/verify` + `cargo test -p lp-broker` pass):
-- Session A, Tasks 0-5: `lp-core/src/sealed.rs` (MemSealer, Sealed, StoredValue, Revealed, should_seal); accessors on
-  VaultState/ItemState (`has`, `card_last4`, `reveal`, `open_entry`, `value_is`, `tag`, `tag_of`, `same_value`);
-  every lp-engine reader of a sealed key goes through them.
-- Behaviour changes: notes left search; `update_login_password` is a password-only patch; `LoginFill` wipes on drop;
-  duplicates/import duplicate check key on the 16-byte tag. Reviewer pass: no critical, findings 3-7 fixed.
-- Session B, Task 6: lp-core tests read sealed keys only through the accessors.
-- Session B, Task 7: storage is now SEALED. `FieldEntry.value` is a private `StoredValue`; `VaultState::apply` returns
-  `Result` (fails only if the OS RNG fails; the op is then half applied and `Unlocked.applied` already counts it, so
-  catch_up won't retry it: a known limit, review it). `MemSealer::open` and `cbor::from_slice` decode with a Zeroizing
-  scratch; `card_last4` comes from `Sealed::hint()`; `debug_assert` in `get`/`text` against sealed keys. Canary tests:
-  lp-core materialize.rs (CANARY), lp-engine `snapshot_tests::the_unlocked_state_holds_no_plaintext_secret`.
-  Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`, `apply` only, 5,000 items
-  x 20 ops, 200k sealed values): 160 ms plain vs 786 ms sealed (~3 us per sealed value, desktop release).
-  `scripts/verify` passed (re-run by the main session); lp-broker tests pass (agent run).
-- Earlier today: memory secret wiping committed a5381b4 (plan 2026-12-21-memory-secret-wiping.md, done).
-In progress: nothing half-done. Session B paused after Task 7 (owner hit the usage limit); NO reviewer pass yet for
-  Tasks 6-7.
-Next step: fresh `reviewer` pass on Tasks 6-7 (diff of crates/lp-core + crates/lp-engine/src/{session,lib,
-  import_export,snapshot,snapshot_tests}.rs), then Task 8 (Windows ProtectedKey32, re-run seal_timing), Task 9 (wrap
-  VK). Note: the gon hook caps `implementer` to sonnet; put `#opus` + reason in the prompt for [opus] tasks.
-Waiting on: owner to commit Sessions A-B when they choose; owner device checks for 0.4.1 (below).
-Verify: scripts/verify && (cd app && bun run build && bun test)
+Plan: docs/plans/2026-12-21-sealed-secret-fields.md (approved 2026-12-21; read both "Changes" sections first)
+Done:
+- Tasks 0-7 committed as 88eeb2a (local, not pushed; a5381b4 is not pushed either). Secret fields, notes, custom
+  fields and their history are sealed in RAM; every reader goes through the `VaultState` accessors.
+- 2026-12-24: independent review of Tasks 6-7: no critical or high; 1 medium and 4 low findings fixed. The fixes are
+  committed separately from 88eeb2a, on top of it (not pushed). What was fixed and what was left as is: plan, "Changes (2026-12-24)".
+- Checks after the last code change: `scripts/verify` and `cargo test -p lp-broker` pass (re-run by the main session).
+  `app/`: `bun run build` and `bun test` (55) pass. Not run: browser e2e, Android, device checks.
+- Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): 155-177 ms plain,
+  774-866 ms sealed (agent run, 4 rounds alternated with 88eeb2a: no slowdown). Baseline for Task 8.
+In progress: nothing half-done.
+Next step: Task 8 (Windows `ProtectedKey32` for the sealer
+  keys): read the plan's Task 8 and its "Notes for Task 8", brief one Opus agent, check the diff, re-run verify and
+  seal_timing. Then Task 9 (wrap VK), a fresh review of 8-9, and Session C (Tasks 10-14).
+Waiting on: owner device checks for 0.4.1 (below).
+Do not commit `audit/localpass-phase9-windows/` or its zip (transfer copy from 2026-11-19).
+Verify: scripts/verify && cargo test -p lp-broker && (cd app && bun run build && bun test)
 
-Still open from 0.4.1 (PR #9 draft, CI green on 9a810ef; issues #2 #4 #5 #6 #7 close on merge):
+Still open from 0.4.1 (PR #9 draft, CI green on 0eacf21, the last pushed commit; issues #2 #4 #5 #6 #7 close on merge):
 - Owner device checks: Windows #2 Cancel with a browser waiting, #6 password after Hello for export/approve/quick
   unlock, #4 reboot / Fast Startup / sign-out / Win+L setting / "Lock and require password" / in-memory mode;
   Android clippy for aarch64, fingerprint + reboot/screen-off password, `e2e/android.ts`; Linux Devices hide/unhide,

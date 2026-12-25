@@ -245,10 +245,16 @@ impl Engine {
                     return Err(e.into());
                 }
             };
-            for (signed, op) in written.iter().zip(&built) {
-                s.state.apply(ctx.me, signed.seq(), op)?;
-                s.applied.insert(ctx.me, signed.seq());
-            }
+            let applied = written
+                .iter()
+                .zip(&built)
+                .try_for_each(|(signed, op)| -> Result<()> {
+                    s.state.apply(ctx.me, signed.seq(), op)?;
+                    s.applied.insert(ctx.me, signed.seq());
+                    Ok(())
+                });
+            wipe_ops(&mut built);
+            applied?;
             let now = now_ms();
             s.clock.observe(
                 OpTime::Logical(LogicalTime {
@@ -257,7 +263,6 @@ impl Engine {
                 }),
                 now,
             );
-            wipe_ops(&mut built);
             Ok(report)
         })?;
         if report.ops > 0 {

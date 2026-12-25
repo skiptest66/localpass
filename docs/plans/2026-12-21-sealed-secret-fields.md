@@ -1,4 +1,4 @@
-Status: approved 2026-12-21, in progress (Session A: Tasks 0-5 done; Session B: Tasks 6-7 done 2026-12-21, uncommitted, not yet reviewed; next: review, Tasks 8-9).
+Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24; review fixes in the "Changes (2026-12-24)" section; next: Task 8, then 9).
 
 # Plan: keep secret fields sealed in RAM while unlocked (KeePass-style), plus the remaining memory items
 
@@ -216,3 +216,25 @@ Carried into Session B:
   `open_entry`, `same_value`, `apply`. The `expected` copies in survivor.rs (~:934) stay for Task 10.
 - (d) Not covered by a test: duplicates skipping an `Unknown` password (Engine cannot write one); covered only by
   the `has` unit test.
+
+## Changes (2026-12-24, after the review of Tasks 6-7)
+
+No critical or high findings. Fixed: an op whose sealing fails is no longer marked applied, so the next `catch_up`
+retries it (`Unlocked::apply`/`fold`, `rebuild` sets `seen_version` last); `cbor::from_slice` uses an input-length
+wiped scratch and `cbor::to_secret_vec` never reallocates; `diff_fields`, `patch_fields` and the snapshot replay wipe
+their temporaries; the lp-core canary covers `file.key`; `Sealed`'s `Debug` no longer prints the card digits.
+
+Known and left as is:
+
+- A local save whose op is written but whose sealing then fails reports an error; the next call picks the op up, but
+  saving a new item again would create a duplicate. The trigger is an OS random number generator failure.
+- `save_item`, `patch_item` and `resolve_conflict` drop unwiped fields if `tick()` fails (exhausted clock only).
+- `lp-engine/src/keys.rs:87` and `:134` encode key bundles with the growing `cbor::to_vec`; `to_secret_vec` is
+  `pub(crate)` and would have to become public. Candidate for Task 9 (it handles the vault key).
+- The `rebuild` half of the retry fix has no test: `fail_next_seal` is per `VaultState` and `rebuild` makes a new one.
+- `Clear` on a field holding a value from a newer app version writes nothing (`has` is false for `Unknown`).
+
+Notes for Task 8 (not a changed scope): reading sealed values goes through `VaultState::{reveal, open_entry, value_is,
+tag, tag_of}` and `apply`. Survivor code and `Unlocked::load` use states outside `with_session` (`survivor.rs`
+~:1224-1336, `:649`, `:1216`; `recovery.rs:1223`), so an accessor called without the batch guard must still work (a
+temporary unwrap), and the guard must close the keys on panic and early return too.

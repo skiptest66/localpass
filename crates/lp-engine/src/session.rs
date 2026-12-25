@@ -72,11 +72,12 @@ impl Unlocked {
         self.flagged.clear();
         self.undecryptable = 0;
         let snapshot = replica.snapshot_since(&VersionVector::new())?;
-        self.seen_version = snapshot.version;
         self.roster_len = snapshot.roster_len;
         for op in &snapshot.ops {
             self.apply(replica, &snapshot.view, op)?;
         }
+        // Only now: callers skip `catch_up` when this equals the replica's version.
+        self.seen_version = snapshot.version;
         let now = now_ms();
         self.clock
             .observe(OpTime::Legacy(self.state.max_hlc()), now);
@@ -105,9 +106,16 @@ impl Unlocked {
         Ok(!snapshot.ops.is_empty())
     }
 
+    /// Folds in one op and marks it applied, unless sealing its secrets failed: then the next
+    /// `catch_up` reads it again.
     fn apply(&mut self, replica: &Replica, view: &RosterView, op: &SignedOp) -> Result<()> {
+        self.fold(replica, view, op)?;
         let entry = self.applied.entry(op.author()).or_insert(0);
         *entry = (*entry).max(op.seq());
+        Ok(())
+    }
+
+    fn fold(&mut self, replica: &Replica, view: &RosterView, op: &SignedOp) -> Result<()> {
         if op.class() != OpClass::Data {
             return Ok(());
         }

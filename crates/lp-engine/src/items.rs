@@ -7,7 +7,7 @@ use lp_core::materialize::{FieldEntry, ItemState, VaultState};
 use lp_core::model::{CustomField, FieldSet, FieldValue, keys, kinds};
 use lp_core::totp::TotpSpec;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{EngineError, Result};
 
@@ -520,10 +520,15 @@ pub(crate) fn patch_fields(
                         },
                     ),
                 };
+                // The old strings are opened plaintext: wipe what gets replaced.
+                if !matches!(label, FieldPatch::Unchanged) {
+                    field.label.zeroize();
+                }
                 if let FieldPatch::Set(label) = label {
                     field.label = label.trim().to_owned();
-                } else if matches!(label, FieldPatch::Clear) {
-                    field.label.clear();
+                }
+                if !matches!(value, FieldPatch::Unchanged) {
+                    field.value.zeroize();
                 }
                 value.apply(&mut field.value, String::new());
                 hidden.apply(&mut field.hidden, false);
@@ -569,19 +574,21 @@ fn diff_fields(
     desired: BTreeMap<String, FieldValue>,
 ) -> Result<Vec<FieldSet>> {
     let mut sets = Vec::new();
-    for (key, value) in desired {
+    for (key, mut value) in desired {
         let unchanged = if value.is_null() {
             !current.has(&key)
         } else {
             state.value_is(current, &key, &value)?
         };
-        if !unchanged {
-            sets.push(FieldSet {
-                base: current.winner(&key).map(|w| w.stamp.op_ref()),
-                key,
-                value,
-            });
+        if unchanged {
+            value.wipe();
+            continue;
         }
+        sets.push(FieldSet {
+            base: current.winner(&key).map(|w| w.stamp.op_ref()),
+            key,
+            value,
+        });
     }
     Ok(sets)
 }

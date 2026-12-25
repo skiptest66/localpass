@@ -4,12 +4,10 @@
 use std::fmt;
 use std::ops::Deref;
 
-use zeroize::Zeroizing;
-
 use crate::crypto::{self, Key32};
 use crate::ids::ItemId;
 use crate::model::{FieldValue, keys};
-use crate::{CoreError, Result};
+use crate::{Result, cbor};
 
 /// A clone shares the keys, so it opens what the original sealed.
 #[derive(Clone)]
@@ -32,11 +30,11 @@ pub struct Sealed {
 }
 
 impl Sealed {
-    /// Last 4 characters of a card number, shown without opening it.
     pub(crate) fn tag_matches(&self, tag: &[u8; 16]) -> bool {
         crypto::ct_eq(&self.tag, tag)
     }
 
+    /// Last 4 characters of a card number, shown without opening it.
     pub fn hint(&self) -> Option<&str> {
         self.hint.as_deref()
     }
@@ -46,7 +44,7 @@ impl fmt::Debug for Sealed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sealed")
             .field("ct_len", &self.ct.len())
-            .field("hint", &self.hint)
+            .field("has_hint", &self.hint.is_some())
             .finish()
     }
 }
@@ -90,19 +88,6 @@ fn aad(item: &ItemId, key: &str) -> Vec<u8> {
     out
 }
 
-fn encode(value: &FieldValue) -> Result<Zeroizing<Vec<u8>>> {
-    // Reserve up front so the writer never reallocates and leaves unwiped copies behind.
-    let size = match value {
-        FieldValue::Text(s) => s.len(),
-        FieldValue::List(l) => l.iter().map(|s| s.len() + 9).sum(),
-        FieldValue::Custom(c) => c.label.len() + c.value.len(),
-        _ => 0,
-    };
-    let mut buf = Zeroizing::new(Vec::with_capacity(size + 64));
-    ciborium::ser::into_writer(value, &mut *buf).map_err(|e| CoreError::Encode(e.to_string()))?;
-    Ok(buf)
-}
-
 impl MemSealer {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -126,7 +111,7 @@ impl MemSealer {
         if !should_seal(key) || !sealable {
             return Ok(StoredValue::Plain(value.clone()));
         }
-        let cbor = encode(value)?;
+        let cbor = cbor::to_secret_vec(value)?;
         let ct = crypto::seal(&self.enc, &aad(item, key), &cbor)?.into_boxed_slice();
         let hint = match value {
             FieldValue::Text(s) if key == keys::CARD_NUMBER => {
@@ -147,11 +132,7 @@ impl MemSealer {
             StoredValue::Plain(v) => Ok(Revealed(v.clone())),
             StoredValue::Sealed(s) => {
                 let cbor = crypto::open(&self.enc, &aad(item, key), &s.ct)?;
-                // The scratch buffer is where ciborium assembles strings: keep it wiped.
-                let mut scratch = Zeroizing::new([0u8; 4096]);
-                ciborium::de::from_reader_with_buffer(&cbor[..], &mut scratch[..])
-                    .map(Revealed)
-                    .map_err(|e| CoreError::Malformed(e.to_string()))
+                cbor::from_slice(&cbor).map(Revealed)
             }
         }
     }
@@ -166,7 +147,7 @@ impl MemSealer {
 
     /// The tag a value would get under `key`, to compare a candidate with a stored value.
     pub fn tag_of(&self, key: &str, value: &FieldValue) -> Result<[u8; 16]> {
-        Ok(self.tag_of_cbor(key, &encode(value)?))
+        Ok(self.tag_of_cbor(key, &cbor::to_secret_vec(value)?))
     }
 
     pub fn same(a: &StoredValue, b: &StoredValue) -> bool {
@@ -204,6 +185,7 @@ mod tests {
             (keys::NOTES, FieldValue::List(vec!["a".into(), "b".into()])),
             ("custom.x", custom(true)),
             ("custom.y", custom(false)),
+            (keys::NOTES, text(&"ä€🔑".repeat(2000))),
         ];
         for (key, value) in cases {
             let stored = s.store(&id, key, &value).unwrap();
@@ -280,5 +262,13 @@ mod tests {
         let revealed = s.open(&id, keys::PASSWORD, &stored).unwrap();
         assert!(!format!("{revealed:?}").contains("s3cr3t"));
         assert!(!format!("{stored:?}").contains("s3cr3t"));
+        let card = s
+            .store(&id, keys::CARD_NUMBER, &text("4111111111119876"))
+            .unwrap();
+        let shown = format!("{card:?}");
+        assert!(
+            shown.contains("has_hint: true") && !shown.contains("9876"),
+            "{shown}"
+        );
     }
 }

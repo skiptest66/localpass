@@ -25,7 +25,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
 
 use crate::clock::{LogicalTime, MAX_LAMPORT, OpTime};
 use crate::crypto::{self, Key32};
@@ -661,7 +660,7 @@ impl VaultSnapshot {
     /// Checks the bounds and invariants, then encodes. The result is a secret.
     pub fn encode(&self) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         self.validate()?;
-        let bytes = zeroize::Zeroizing::new(cbor::to_vec(self)?);
+        let bytes = cbor::to_secret_vec(self)?;
         if bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(bad("the vault is too large for a snapshot"));
         }
@@ -1037,9 +1036,7 @@ pub fn plan_replay(snapshot: &VaultSnapshot, target: &ReplayTarget) -> Result<Re
                     value: e.value.clone(),
                     base: e.base.as_ref().map(|_| WORST_BASE),
                 };
-                let mut encoded = cbor::to_vec(&set)?;
-                let len = encoded.len();
-                encoded.zeroize();
+                let len = cbor::encoded_len(&set)?;
                 if OP_OVERHEAD + len > MAX_DATA_OP_LEN {
                     let mut value = set.value;
                     value.wipe();

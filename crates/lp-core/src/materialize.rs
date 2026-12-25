@@ -233,6 +233,9 @@ pub struct VaultState {
     /// Unverified here (the reader checks the signature); display only, never membership.
     pub rejoins: BTreeMap<OpRef, RejoinEntry>,
     sealer: MemSealer,
+    /// Makes sealing the next secret field fail once.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fail_next_seal: bool,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -254,6 +257,8 @@ impl VaultState {
             recoveries: BTreeMap::new(),
             rejoins: BTreeMap::new(),
             sealer: MemSealer::new()?,
+            #[cfg(any(test, feature = "test-utils"))]
+            fail_next_seal: false,
         })
     }
 
@@ -326,6 +331,10 @@ impl VaultState {
                 for f in fields {
                     let entries = state.fields.entry(f.key.clone()).or_default();
                     if let Err(pos) = entries.binary_search_by(|e| e.stamp.cmp(&stamp)) {
+                        #[cfg(any(test, feature = "test-utils"))]
+                        if should_seal(&f.key) && std::mem::take(&mut self.fail_next_seal) {
+                            return Err(crate::CoreError::Rng);
+                        }
                         let value = self.sealer.store(item, &f.key, &f.value)?;
                         entries.insert(
                             pos,
@@ -525,7 +534,8 @@ mod tests {
     }
 
     /// Every sealed class, each with a history entry and a concurrent conflict: none of the
-    /// values may show in the state's `Debug` output, which stands for any dump of its memory.
+    /// values may show in the state's `Debug` output. That shows only that the state's own fields
+    /// hold no plaintext; it says nothing about copies elsewhere in memory.
     #[test]
     fn sealed_values_never_appear_in_the_state() {
         use crate::model::CustomField;
@@ -546,6 +556,7 @@ mod tests {
                 (keys::CARD_NUMBER, t("card-number")),
                 (keys::CARD_CVV, t("card-cvv")),
                 (keys::PASSKEY_PRIVATE_KEY, t("passkey")),
+                ("file.key", t("file-key")),
                 (keys::NOTES, t("notes")),
                 ("custom.hidden", custom(&format!("h{n}"), true)),
                 ("custom.visible", custom(&format!("v{n}"), false)),

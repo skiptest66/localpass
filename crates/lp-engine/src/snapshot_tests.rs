@@ -932,6 +932,41 @@ async fn the_unlocked_state_holds_no_plaintext_secret() {
     check(&phone, "phone after unlock");
 }
 
+/// A synced op whose sealing fails once is read again by the next catch-up, not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_op_that_failed_to_seal_is_applied_by_the_next_catch_up() {
+    let (pd, ld) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (phone, laptop, shared, _) = rich_pair(pd.path(), ld.path()).await;
+    laptop.catch_up().unwrap();
+    phone.stop_sync();
+    laptop.stop_sync();
+    phone
+        .update_login_password(&shared, "after-failure")
+        .unwrap();
+    let replica = &laptop.ctx().unwrap().replica;
+    let ops = phone
+        .ctx()
+        .unwrap()
+        .replica
+        .ops_missing_for(&replica.version_vector().unwrap())
+        .unwrap();
+    assert!(!ops.is_empty());
+    {
+        // Under the session lock, so no background catch-up takes the injected failure.
+        let mut guard = laptop.session();
+        let s = guard.as_mut().unwrap();
+        replica.ingest(ops, &mut Vec::new()).unwrap();
+        s.state.fail_next_seal = true;
+        assert!(s.catch_up(replica).is_err());
+        assert_ne!(s.seen_version, replica.version());
+        assert!(s.catch_up(replica).unwrap());
+        assert_eq!(s.seen_version, replica.version());
+        assert_eq!(s.undecryptable, 0);
+    }
+    let password = laptop.field_secret(&shared, "password").unwrap();
+    assert_eq!(*password, "after-failure");
+}
+
 /// Cost of sealing: materializes 5,000 items x 20 ops (two secret-class fields each) into a
 /// fresh state, with the fields sealed and with the same values under keys that stay plain.
 /// Signature checks and op decryption of a real unlock are the same in both and not measured.
