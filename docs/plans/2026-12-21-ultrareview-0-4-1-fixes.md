@@ -1,4 +1,4 @@
-Status: in progress (approved 2026-12-21)
+Status: done 2026-12-25 (approved 2026-12-21; Tasks 1-3 committed 0eacf21, device checks 2026-12-25). Not tested for the unlock policy: a sign-out without a reboot, Fast Startup, a real phone.
 
 # 0.4.1: fix the ultrareview findings on the unlock policy
 

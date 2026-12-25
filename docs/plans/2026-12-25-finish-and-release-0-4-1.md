@@ -122,3 +122,20 @@ Afterwards remove the Hello key (`quick_unlock_disable`) and the profile folder.
 ## Open questions
 
 None.
+
+## Changes (2026-12-25)
+
+Tasks 1-4 are done (a6a7162, 9aa2fc8, ad27eb8). What differed from the plan:
+
+- Task 1, measured: after a wrong PIN Windows opens a new dialog window each time (new handle, new CredentialUIBroker process).
+- Task 1: the running quick unlock is cancelled on every session lock and sleep, whatever the "after OS lock" setting says:
+  nobody is there to answer the dialog.
+- Task 1: the checks do not each keep their own list of dialogs. One shared tracker (`Dialogs` in `hello.rs`) gives a new
+  dialog to the check started last of those without one, or, when all have one, to the check started last. So cancelling one
+  check does not close the dialog of another. Each check still has its own watcher thread.
+- Task 3: `android.ts` and `android-save.ts` failed once each on the freshly started emulator (the app's web view never answered
+  after the first install; Chrome's one-time "Chrome notifications" screen covered its menu). Both passed in full on the rerun.
+- Task 4: the owner entered the wrong PIN while turning Windows Hello on, not at an unlock. Both use the same watcher.
+- Task 4: Quit was checked by closing the window with close-to-tray off. The tray's Quit was not clicked; it ends in the same
+  exit event.
+- Task 6: the owner approved deleting the old v0.4.1 tag in the session goal of 2026-12-25.

@@ -1,4 +1,4 @@
-Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, Session C: Tasks 10-14 and their review done 2026-12-25; see the "Changes (2026-12-25)" sections; open: the owner's device checks).
+Status: done 2026-12-25 (approved 2026-12-21; Tasks 0-14, their reviews and the device checks; see the "Changes" sections). Open: issue #10 (https://github.com/skiptest66/localpass/issues/10), the in-RAM keys on Linux and Android have no extra protection.
 
 # Plan: keep secret fields sealed in RAM while unlocked (KeePass-style), plus the remaining memory items
 
