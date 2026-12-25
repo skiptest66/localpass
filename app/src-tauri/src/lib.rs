@@ -566,9 +566,12 @@ fn session_event(app: &AppHandle, event: autolock::SessionEvent) {
     if matches!(
         event,
         autolock::SessionEvent::Locked | autolock::SessionEvent::Suspending
-    ) && let Err(e) = state.engine.note_os_lock()
-    {
-        warn!(error = %e, "could not record the OS lock for the unlock policy");
+    ) {
+        if let Err(e) = state.engine.note_os_lock() {
+            warn!(error = %e, "could not record the OS lock for the unlock policy");
+        }
+        // Whatever the policy says: nobody is there to answer a Windows Hello dialog.
+        commands::cancel_quick_unlock();
     }
     // Read after recording the lock: an unlock that finished meanwhile is locked as usual.
     let unlocked = state.engine.status() == VaultStatus::Unlocked;
@@ -613,6 +616,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     if let Err(e) = state.engine.lock_require_password() {
                         warn!(error = %e, "could not record the password requirement");
                     }
+                    commands::cancel_quick_unlock();
                 }
                 "sync" => {
                     let engine = state.engine.clone();
@@ -946,9 +950,13 @@ pub fn run() {
                 }
             }
             // Every orderly quit (tray Quit, the last window closed without close-to-tray) ends
-            // here: what LocalPass copied does not outlive it (L-16).
+            // here: what LocalPass copied does not outlive it (L-16), nor does a Windows Hello
+            // dialog that nobody answered.
             RunEvent::Exit => {
                 clipboard::clear_ours_now();
+                commands::cancel_quick_unlock();
+                #[cfg(windows)]
+                hello::wait_for_closing_dialogs();
             }
             _ => {}
         });

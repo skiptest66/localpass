@@ -1,6 +1,8 @@
 //! Commands invoked by the UI. Secrets are copied from Rust; list views never
 //! receive passwords. Argon2-heavy calls run on blocking threads.
 
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lp_core::passgen::PasswordOptions;
@@ -259,6 +261,7 @@ pub async fn unlock(state: State<'_, AppState>, password: String) -> CmdResult<(
     let engine = state.engine.clone();
     let password = Zeroizing::new(password);
     blocking(move || engine.unlock(&password).map_err(err)).await?;
+    cancel_quick_unlock();
     state.touch();
     // Sync may not have started yet if the device secret needed repair.
     if !state.engine.sync_running() {
@@ -267,9 +270,23 @@ pub async fn unlock(state: State<'_, AppState>, password: String) -> CmdResult<(
     Ok(())
 }
 
+/// The quick unlock that is waiting for Windows Hello, so that it can be cancelled.
+#[cfg(windows)]
+static QUICK_UNLOCK: Mutex<Option<Arc<crate::hello::CancelHandle>>> = Mutex::new(None);
+
+/// Cancels the quick unlock that is waiting for Windows Hello, if there is one, and has its
+/// dialog closed: it no longer applies. Does not wait for that. Does nothing off Windows.
+pub(crate) fn cancel_quick_unlock() {
+    #[cfg(windows)]
+    if let Some(check) = &*QUICK_UNLOCK.lock().expect("quick unlock") {
+        check.cancel();
+    }
+}
+
 /// Unlocks with Windows Hello. Also used when a browser or Windows asks for something while
 /// the vault is locked (`for_client`): the user is then in another program, so a focus window
 /// is brought up first to let the Hello dialog come to the front (see `focus.rs`).
+/// Only one runs at a time: a new one cancels the one before, which answers "cancelled".
 #[cfg(windows)]
 pub(crate) async fn quick_unlock(engine: &Engine, for_client: bool) -> CmdResult<()> {
     let engine = engine.clone();
@@ -280,16 +297,35 @@ pub(crate) async fn quick_unlock(engine: &Engine, for_client: bool) -> CmdResult
         } else {
             "unlock screen"
         };
-        // No Windows Hello prompt at all when only the master password may unlock now.
-        if engine.password_reason().is_some() {
-            tracing::info!(target: "lp_prompt", why, "no Windows Hello: password required");
-            return Err(err(lp_engine::EngineError::PasswordRequired));
+        // Registered before the policy is read: an OS lock from here on cancels this check.
+        let cancel = Arc::new(crate::hello::CancelHandle::default());
+        let older = QUICK_UNLOCK
+            .lock()
+            .expect("quick unlock")
+            .replace(cancel.clone());
+        if let Some(older) = older {
+            older.cancel();
         }
-        let _focus = for_client
-            .then(|| crate::focus::Anchor::acquire(why))
-            .flatten();
-        let key = crate::hello::derive_key(&id, false, why)?;
-        engine.unlock_quick(&key).map_err(err)
+        let result = (|| {
+            // No Windows Hello prompt at all when only the master password may unlock now.
+            if engine.password_reason().is_some() {
+                tracing::info!(target: "lp_prompt", why, "no Windows Hello: password required");
+                return Err(err(lp_engine::EngineError::PasswordRequired));
+            }
+            // Windows may show the same window again: a late close must not hit the new dialog.
+            crate::hello::wait_for_closing_dialogs();
+            let _focus = for_client
+                .then(|| crate::focus::Anchor::acquire(why))
+                .flatten();
+            let key = crate::hello::derive_key(&id, false, &cancel, why)?;
+            engine.unlock_quick(&key).map_err(err)
+        })();
+        // Only its own entry: a newer quick unlock may have taken the slot.
+        QUICK_UNLOCK
+            .lock()
+            .expect("quick unlock")
+            .take_if(|check| Arc::ptr_eq(check, &cancel));
+        result
     })
     .await
 }
@@ -366,7 +402,9 @@ pub fn lock(state: State<'_, AppState>) {
 /// Locks and makes the next unlock password-only, also after a restart of the app.
 #[tauri::command]
 pub fn lock_require_password(state: State<'_, AppState>) -> CmdResult<()> {
-    state.engine.lock_require_password().map_err(err)
+    let locked = state.engine.lock_require_password().map_err(err);
+    cancel_quick_unlock();
+    locked
 }
 
 #[tauri::command]
@@ -415,7 +453,8 @@ pub async fn quick_unlock_enable(
             let grant = engine
                 .confirm_password(&password, GrantPurpose::QuickUnlockEnable)
                 .map_err(err)?;
-            let key = crate::hello::derive_key(&id, true, "turn on quick unlock")?;
+            let cancel = crate::hello::CancelHandle::default();
+            let key = crate::hello::derive_key(&id, true, &cancel, "turn on quick unlock")?;
             engine.quick_unlock_enable(&key, grant).map_err(err)
         })
         .await
