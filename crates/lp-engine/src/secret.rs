@@ -356,6 +356,7 @@ mod platform {
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
+    use zeroize::Zeroize;
 
     use crate::{EngineError, Result};
 
@@ -366,10 +367,14 @@ mod platform {
         }
     }
 
-    /// Copies DPAPI's output and frees it.
+    /// Copies DPAPI's output, wipes it (it may be the plaintext) and frees it.
     unsafe fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
-        // SAFETY: on success DPAPI returns a LocalAlloc'd buffer of cbData bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+        // SAFETY: on success DPAPI returns a LocalAlloc'd buffer of cbData bytes, which only we
+        // hold.
+        let buffer = unsafe { std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize) };
+        let bytes = buffer.to_vec();
+        buffer.zeroize();
+        // SAFETY: frees that same allocation once; `buffer` is not used again.
         unsafe { LocalFree(out.pbData as _) };
         bytes
     }

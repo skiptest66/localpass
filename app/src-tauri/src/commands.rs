@@ -503,7 +503,7 @@ pub fn reveal_item_secret(
     state: State<'_, AppState>,
     id: String,
     secret: ItemSecret,
-) -> CmdResult<String> {
+) -> CmdResult<Zeroizing<String>> {
     state.touch();
     state.engine.reveal_item_secret(&id, &secret).map_err(err)
 }
@@ -680,7 +680,7 @@ pub async fn totp_qr_from_screen(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Generated {
-    password: String,
+    password: Zeroizing<String>,
     entropy_bits: f64,
 }
 
@@ -688,7 +688,7 @@ pub struct Generated {
 pub fn generate_password(options: PasswordOptions) -> CmdResult<Generated> {
     let password = Engine::generate_password(&options).map_err(err)?;
     Ok(Generated {
-        password: password.to_string(),
+        password,
         entropy_bits: options.entropy_bits(),
     })
 }

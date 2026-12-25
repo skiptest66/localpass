@@ -145,7 +145,7 @@ fn item_detail_reveals_one_value_and_patches_leave_other_registers_alone() {
     assert!(serial["passwordHistory"][0].get("value").is_none());
     let first = detail.password_history[0].op.clone();
 
-    let reveal = |secret| e.reveal_item_secret(&id, &secret);
+    let reveal = |secret| e.reveal_item_secret(&id, &secret).map(|v| v.to_string());
     assert_eq!(reveal(ItemSecret::Password).unwrap(), "password-after-edit");
     assert_eq!(
         reveal(ItemSecret::PasswordHistory { op: first.clone() }).unwrap(),
@@ -311,7 +311,7 @@ async fn phone_home_work_story() {
         op: loser.op.clone(),
     };
     assert_eq!(
-        home.reveal_item_secret(&gmail, &other).unwrap(),
+        *home.reveal_item_secret(&gmail, &other).unwrap(),
         loser.value
     );
     // Picking the other value resolves the conflict on both after a sync.

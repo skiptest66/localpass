@@ -1,4 +1,4 @@
-Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, Session C: Task 10 done 2026-12-25; see the "Changes (2026-12-25)" sections; next: Tasks 11-14, then a review of Session C).
+Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, Session C: Tasks 10-11 done 2026-12-25; see the "Changes (2026-12-25)" sections; next: Tasks 12-14, then a review of Session C).
 
 # Plan: keep secret fields sealed in RAM while unlocked (KeePass-style), plus the remaining memory items
 
@@ -303,3 +303,34 @@ Done, with another design than the task text: nothing is kept sealed, because no
 Known and left as is: if a later value fails to open, `items::view`, `export_items` and `VaultSnapshot::capture` drop
 the values they already opened without wiping them. No test makes the capture at commit time fail, or loses a folder or
 the rejoin record in an import; those paths were checked by reading only.
+
+## Changes (2026-12-25, Task 11)
+
+Done. The stored client file and the wire formats are unchanged. Differences from the task text:
+
+- More files than listed, because the same secrets pass through them: `framing.rs`, `client.rs` and `protocol.rs` in
+  `lp-broker`, the app's `broker.rs` (client file), `lp-engine` (`lib.rs`, `credentials.rs`, `secret.rs`) and
+  `lp-winauth/src/store.rs`.
+- JSON that can hold a secret is encoded with `framing::to_secret_vec` into one exactly sized, wiped buffer: a growing
+  one leaves pieces in freed memory. Answers still queued when a connection ends are wiped too.
+- `framing::wipe` empties the strings of a `serde_json::Value` after its last use. The passwords in `SaveLogin` and
+  `CheckLogin` and the secret in `Paired` are `Zeroizing<String>` (zeroize's `serde` feature).
+- The helper's `res_frame` checks the app's answer and passes its bytes on without parsing the strings. The key order
+  is now `t`, then `body`; the JSON is otherwise the same.
+- `framing::read_body` grows its buffer by hand and wipes each outgrown one; tokio's `read_to_end` reallocates.
+- Also wiped: DPAPI's output buffer before `LocalFree`, and the password of a browser save in `create_login` and
+  `update_login_password`.
+
+For Task 14 (README limits), copies that stay: serde_json's scratch buffer for escaped strings and serde's buffering of
+tagged and flattened types; tokio's stdin/stdout buffers in the helper; snow's internals; Tauri IPC and the web view,
+also incoming `ItemInput`/`ItemPatch`; arboard and the system clipboard; Android JNI/Kotlin and `lp_engine::provider`.
+
+Known and left as is:
+
+- `save_item` and `patch_item` drop the new values unwiped if they fail before the op is built (a later field is
+  invalid, the vault was locked meanwhile, `value_is` or `tick()` fails).
+- `Client::request`/`response` return a plain `Value`; only passkey requests use them.
+- `Request`'s derived `Debug` prints the password, as before; nothing logs a `Request` today.
+- `random_bytes` returns by value (possible stack copy); `b64u::decode` can leave a partly decoded buffer on bad input.
+
+That the memory is wiped was checked by reading only; no test reads freed memory.

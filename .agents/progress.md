@@ -11,17 +11,21 @@ Done:
 - 2026-12-25: Task 9 (`Unlocked.vk` wrapped) and the fixes from the independent review of Tasks 8-9 (nothing critical or
   high) done, checked by the main session, committed on top of a0e8542 (not pushed). Session B is complete.
 - 2026-12-25: Task 10 (no plaintext in an open recovery preview or survivor review, KEK protected, `ItemView` wiped) done,
-  checked by the main session, committed on top of a543f06 (not pushed). It keeps no copies instead of sealed ones: plan, last "Changes" section.
-- Checks after the last code change: all steps of `scripts/verify` (744 Rust and 523 extension tests) and
-  `cargo test -p lp-broker` (144) pass (run by the main session), but one extension test failed once (see "Flake").
-  `app/`: `bun run build` and `bun test` (55) passed on 2026-12-24, not re-run (no change there). Not run: browser e2e, Android and Linux builds, CI, device checks.
+  checked by the main session, committed as e0c4d04 (not pushed). It keeps no copies instead of sealed ones: plan, "Changes (2026-12-25, Task 10)".
+- 2026-12-25: Task 11 (copies on the broker, helper and UI paths wiped) done, checked by the main session, committed
+  on top of e0c4d04 (not pushed). Differences and what stays: plan, last "Changes" section.
+- Checks after the last code change: all steps of `scripts/verify` and `cargo test -p lp-broker` (150) pass (run by the main
+  session, 2026-12-25). Counts from the agent's run before the last follow-up: 750 Rust and 523 extension tests.
+  `app/`: `bun run build` and `bun test` (55) passed on 2026-12-24, not re-run (no frontend change). Not run: browser e2e
+  (`e2e/run.ts` is worth running, the helper's relay changed; it temporarily changes the real Chrome registry entry and
+  restores it), Android and Linux builds, CI, device checks.
 - Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): about 200 ms plain, 1.0 s
   sealed on a loaded machine; 170-178 and 920-946 ms on a quieter one. Compare builds only in alternating runs: low
   memory (WSL) once tripled the numbers.
 In progress: nothing half-done.
-Next step: Task 11 (copies on broker and UI paths; `lp-broker` server.rs, clients.rs, nmhost.rs and the app's
-  commands.rs): read the plan's Task 11, brief one Opus agent (medium effort), check the diff, re-run the checks. Then
-  Tasks 12-14 and a fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
+Next step: Task 12 (crash-dump exclusion, release builds only; root `Cargo.toml` and the app's lib.rs): read the
+  plan's Task 12, brief one Opus agent (medium effort), check the diff, re-run the checks. Then Tasks 13-14 and a
+  fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
 Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
   alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
 Waiting on: owner device checks for 0.4.1 (below).

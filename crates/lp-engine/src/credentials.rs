@@ -425,15 +425,17 @@ impl Engine {
             .map(str::to_string)
             .or_else(|| origin.registrable_domain())
             .unwrap_or_else(|| origin.host.clone());
-        let id = self.save_item(&ItemInput {
+        let mut input = ItemInput {
             title: name,
             username: username.trim().to_string(),
             password: password.to_string(),
             urls: vec![origin.serialized()],
             ..Default::default()
-        })?;
+        };
+        let saved = self.save_item(&input);
+        input.password.zeroize();
         Ok(SaveLoginOutcome {
-            id,
+            id: saved?,
             status: SaveStatus::Created,
         })
     }
@@ -463,14 +465,15 @@ impl Engine {
                 status: SaveStatus::Unchanged,
             });
         }
-        // shortcut: the patch's String is not wiped, until ItemPatch takes Zeroizing.
-        self.patch_item(
-            id,
-            &ItemPatch {
-                password: FieldPatch::Set(password.to_string()),
-                ..Default::default()
-            },
-        )?;
+        let mut patch = ItemPatch {
+            password: FieldPatch::Set(password.to_string()),
+            ..Default::default()
+        };
+        let patched = self.patch_item(id, &patch);
+        if let FieldPatch::Set(password) = &mut patch.password {
+            password.zeroize();
+        }
+        patched?;
         Ok(SaveLoginOutcome {
             id: id.to_string(),
             status: SaveStatus::Updated,

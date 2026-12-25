@@ -42,7 +42,7 @@ use crate::channel::{
     self, ChannelError, Opener, Sealer, comparison_code, handshake_frame, read_handshake_frame,
 };
 use crate::clients::ClientKind;
-use crate::framing::{read_message, write_message};
+use crate::framing::{read_message, to_secret_vec, wipe, write_message};
 use crate::protocol::{ClientMessage, PROTOCOL_VERSION, ResponseEnvelope, ServerMessage};
 
 /// Why a call failed. The first group says what the provider should tell the OS.
@@ -386,7 +386,6 @@ where
                 secret,
                 status,
             } => {
-                let secret = Zeroizing::new(secret);
                 let secret = Zeroizing::new(
                     b64u::decode(&secret)
                         .map_err(|e| ClientError::Protocol(format!("bad secret ({e})")))?,
@@ -577,7 +576,8 @@ where
         self.next_id += 1;
         let id = self.next_id;
         object.insert("id".into(), id.into());
-        let bytes = Zeroizing::new(serde_json::to_vec(&value).expect("a JSON value serializes"));
+        let bytes = to_secret_vec(&value).expect("a JSON value serializes");
+        wipe(&mut value);
         // A write cut short leaves half a message on the wire.
         self.broken = true;
         let sent = step("request", self.timeouts.step, self.tx.send(&bytes)).await;

@@ -7,11 +7,19 @@ use std::io;
 use std::sync::Mutex;
 
 use lp_core::passkey::b64u;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
+// `b64u`'s own serde functions go through a `String` that is not wiped.
+fn serialize_secret<S: Serializer>(secret: &[u8], s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&Zeroizing::new(b64u::encode(secret)))
+}
+
 fn deserialize_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<Vec<u8>>, D::Error> {
-    b64u::deserialize(d).map(Zeroizing::new)
+    let text = Zeroizing::<String>::deserialize(d)?;
+    b64u::decode(&text)
+        .map(Zeroizing::new)
+        .map_err(serde::de::Error::custom)
 }
 
 /// What a client may do. Extensions can do everything; an OS passkey provider only passkeys.
@@ -30,7 +38,7 @@ pub struct ClientRecord {
     pub name: String,
     pub kind: ClientKind,
     #[serde(
-        serialize_with = "b64u::serialize",
+        serialize_with = "serialize_secret",
         deserialize_with = "deserialize_secret"
     )]
     pub secret: Zeroizing<Vec<u8>>,

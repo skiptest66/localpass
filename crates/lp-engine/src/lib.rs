@@ -1133,11 +1133,8 @@ impl Engine {
         self.with_item(id, items::detail)
     }
 
-    pub fn reveal_item_secret(&self, id: &str, secret: &ItemSecret) -> Result<String> {
-        // shortcut: the String leaves the wiping wrapper, until the app side takes Zeroizing.
-        self.with_item(id, |state, item| {
-            items::reveal(state, item, secret).map(|mut v| std::mem::take(&mut *v))
-        })
+    pub fn reveal_item_secret(&self, id: &str, secret: &ItemSecret) -> Result<Zeroizing<String>> {
+        self.with_item(id, |state, item| items::reveal(state, item, secret))
     }
 
     /// Writes only requested fields, using the current state under the session lock.

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lp_broker::check::{Approvals, Session};
+use lp_broker::framing::to_secret_vec;
 use lp_broker::server::BoxFuture;
 use lp_broker::startup::{ListenerStatus, Retry};
 use lp_broker::{
@@ -56,6 +57,7 @@ impl ClientFile {
                     .unprotect(CLIENTS_PURPOSE, &blob)
                     .map_err(|_| "could not decrypt the paired clients")
                     .and_then(|plain| {
+                        let plain = zeroize::Zeroizing::new(plain);
                         serde_json::from_slice::<Vec<ClientRecord>>(&plain)
                             .map_err(|_| "could not parse the paired clients")
                     });
@@ -88,7 +90,7 @@ impl ClientFile {
     /// succeeded, so memory and file always agree.
     fn save(&self, clients: &BTreeMap<String, ClientRecord>) -> io::Result<()> {
         let list: Vec<&ClientRecord> = clients.values().collect();
-        let plain = zeroize::Zeroizing::new(serde_json::to_vec(&list).map_err(io::Error::other)?);
+        let plain = to_secret_vec(&list).map_err(io::Error::other)?;
         let blob = self
             .protector
             .protect(CLIENTS_PURPOSE, &plain)
