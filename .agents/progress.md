@@ -46,10 +46,30 @@ Verify: scripts/verify && cargo test -p lp-broker && (cd app && bun run build &&
 Still open from 0.4.1 (PR #9 draft, last pushed commit 272515d: Linux, Windows and web jobs green, the
 advisory job failed on RUSTSEC-2026-0717 (tao 0.37.1), fixed by tao 0.37.3, pushed right after; issues #2 #4 #5 #6 #7 close
 on merge):
-- Owner device checks: Windows #2 Cancel with a browser waiting, #6 password after Hello for export/approve/quick
-  unlock, #4 reboot / Fast Startup / sign-out / Win+L setting / "Lock and require password" / in-memory mode;
+- Owner device checks: Windows done (see "Results of the Windows session"). Left:
   Android clippy for aarch64, fingerprint + reboot/screen-off password, `e2e/android.ts`. The Linux ones are done (below). Then set plan statuses in docs/plans/README.md.
 - Owner to review decisions 0002 (quick-unlock password rules) and 0003 (notes sealed, out of search; draft).
+Results of the Windows session (2026-12-25, Windows 11, at 05086ff, debug build, throwaway profiles; the installed 0.4.0 and its
+vault were not used, the Chrome and Edge keys were put back):
+- #2: Cancel, Esc and the window's X end a waiting browser unlock (real app, headless Chrome); vault stays locked, a later unlock
+  fills nothing.
+- #6: approving a device: wrong password, cancel or lock adds none, the right one does. Owner: a wrong password at enrolment starts no
+  Hello; cancelled exports wrote no file (JSON and backup), the right password did.
+- #4: "Lock and require password", in-memory mode, "after OS lock" across app restarts, turning them off needs the password, a
+  browser's Unlock gets the password form and no Hello. Real Win+L with the setting on: password only. Setting off, and sleep:
+  checked by posting Windows' own messages (WTS_SESSION_LOCK, PBT_APMSUSPEND) to the test app, not with a real lock or sleep.
+- `e2e/app.ts`, `app-pairing.ts`, `app-recovery.ts` pass.
+- #4 reboot (real): Hello refused with the reason "boot", allowed again after the password. A sign-out without a reboot was not
+  tested. Fast Startup cannot run on this PC (hibernation is off). The test vault and its Hello key were removed.
+Found on Windows, not fixed, owner to decide:
+- After a wrong Hello PIN the dialog comes back behind the window (owner saw it). `focus_hello_dialog` (`hello.rs`) raises only the
+  first dialog it sees; that a new window opens after a wrong PIN is likely, not measured. Old code (same in 0.4.0).
+- Backup password: under 8 characters "Save backup..." is only greyed out, with no hint (`Settings.tsx`, `BackupModal`). The change
+  master password dialog has the same gap.
+- A Hello dialog the unlock screen opened by itself after auto-lock stays open when nobody answers: a later lock opened a second one
+  and it was still there after the app ended. The engine refuses its answer when the password is required.
+Gotcha for e2e: a paired browser's helper starts LocalPass by itself when it is not running, so close the test browser before
+  stopping a test app, or a second copy shares the profile.
 Results of the Linux session (2026-12-25, CachyOS, at dbffa9d; built in `target/linux-checks`, because the owner's running app
 and Brave Origin use `target/debug/localpass`):
 - Core dump of a small C program: heap marker found once with the default filter, 0 times with filter 0.
