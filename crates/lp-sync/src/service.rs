@@ -228,6 +228,8 @@ pub struct SyncAttempt {
 }
 
 struct Invite {
+    /// Tells a pairing attempt whether the open invite is still the one it began under.
+    id: u64,
     code: String,
     expires: Instant,
     failures: u32,
@@ -237,6 +239,8 @@ struct Invite {
 struct State {
     peers: BTreeMap<PeerKey, PeerEntry>,
     invite: Option<Invite>,
+    /// Id of the latest invite.
+    last_invite: u64,
     ips: Vec<IpAddr>,
     addrbook_at: Option<Instant>,
     epoch: u64,
@@ -354,6 +358,7 @@ impl SyncService {
             state: Mutex::new(State {
                 peers,
                 invite: None,
+                last_invite: 0,
                 ips: netutil::local_ips(),
                 addrbook_at: None,
                 epoch: 0,
@@ -513,12 +518,16 @@ impl SyncService {
 
     /// Opens an invite for `code` (see [`pairing`]). Replaces any open invite.
     pub fn start_invite(&self, code: String, handler: Arc<dyn InviteHandler>) -> Result<()> {
+        // Advertised under the lock, so closing an older invite cannot withdraw this one's.
+        let mut st = self.inner.state.lock().expect("state");
         if let Some(d) = &self.inner.discovery
             && d.advertise_pairing(self.inner.port).is_err()
         {
             warn!("could not advertise the invite; joiner must use the address or QR code");
         }
-        self.inner.state.lock().expect("state").invite = Some(Invite {
+        st.last_invite += 1;
+        st.invite = Some(Invite {
+            id: st.last_invite,
             code,
             expires: Instant::now() + pairing::INVITE_TTL,
             failures: 0,
@@ -528,7 +537,8 @@ impl SyncService {
     }
 
     pub fn cancel_invite(&self) {
-        self.inner.close_invite();
+        self.inner
+            .close_invite(&mut self.inner.state.lock().expect("state"));
     }
 
     pub fn invite_active(&self) -> bool {
@@ -918,6 +928,9 @@ impl Inner {
             }
             let epoch_stale = self.discovery.is_some() && st.epoch != epoch_of(now_ms());
             let expired = st.invite.as_ref().is_some_and(|i| i.expires <= now);
+            if expired {
+                self.close_invite(&mut st);
+            }
             let addrbook_due = st
                 .addrbook_at
                 .is_none_or(|t| now.duration_since(t) >= self.config.addrbook_every);
@@ -934,7 +947,6 @@ impl Inner {
             self.advertise();
         }
         if expired {
-            self.close_invite();
             self.emit(SyncEvent::InviteFinished {
                 device: None,
                 error: Some("invite expired".into()),
@@ -1280,8 +1292,10 @@ impl Inner {
         }
     }
 
-    fn close_invite(&self) {
-        self.state.lock().expect("state").invite = None;
+    /// Takes the locked state, so that no newer invite can open between the caller's check, the
+    /// change and the end of the advertisement.
+    fn close_invite(&self, st: &mut State) {
+        st.invite = None;
         if let Some(d) = &self.discovery {
             d.stop_pairing();
         }
@@ -1291,11 +1305,11 @@ impl Inner {
         let Ok(_guard) = self.pairing.try_lock() else {
             return;
         };
-        let (code, handler) = {
+        let (id, code, handler) = {
             let st = self.state.lock().expect("state");
             match &st.invite {
                 Some(inv) if inv.expires > Instant::now() => {
-                    (inv.code.clone(), inv.handler.clone())
+                    (inv.id, inv.code.clone(), inv.handler.clone())
                 }
                 _ => return,
             }
@@ -1310,7 +1324,12 @@ impl Inner {
         };
         match pairing::run_inviter(stream, &params).await {
             Ok(device) => {
-                self.close_invite();
+                {
+                    let mut st = self.state.lock().expect("state");
+                    if st.invite.as_ref().is_some_and(|inv| inv.id == id) {
+                        self.close_invite(&mut st);
+                    }
+                }
                 info!("device joined");
                 self.emit(SyncEvent::InviteFinished {
                     device: Some(device),
@@ -1322,16 +1341,17 @@ impl Inner {
             Err(InviteFailure::WrongCode) => {
                 let left = {
                     let mut st = self.state.lock().expect("state");
-                    match st.invite.as_mut() {
-                        Some(inv) => {
-                            inv.failures += 1;
-                            MAX_FAILED_ATTEMPTS.saturating_sub(inv.failures)
-                        }
-                        None => 0,
+                    let Some(inv) = st.invite.as_mut().filter(|inv| inv.id == id) else {
+                        return;
+                    };
+                    inv.failures += 1;
+                    let left = MAX_FAILED_ATTEMPTS.saturating_sub(inv.failures);
+                    if left == 0 {
+                        self.close_invite(&mut st);
                     }
+                    left
                 };
                 if left == 0 {
-                    self.close_invite();
                     self.emit(SyncEvent::InviteFinished {
                         device: None,
                         error: Some("too many wrong codes; start a new invite".into()),
@@ -1343,7 +1363,13 @@ impl Inner {
                 }
             }
             Err(InviteFailure::Declined) => {
-                self.close_invite();
+                {
+                    let mut st = self.state.lock().expect("state");
+                    if st.invite.as_ref().is_some_and(|inv| inv.id != id) {
+                        return; // The event would close the newer invite's dialog.
+                    }
+                    self.close_invite(&mut st);
+                }
                 self.emit(SyncEvent::InviteFinished {
                     device: None,
                     error: Some("declined".into()),
@@ -1388,6 +1414,7 @@ mod tests {
     }
 
     use crate::channel::SecureChannel;
+    use crate::framing::{read_frame, write_frame};
     use crate::pairing::{BoxFuture, JoinAccept, JoinRequest};
     use crate::protocol::{Auth, PROTO_VERSION, State, SyncMsg, dial_preamble, sync_prologue};
     use lp_core::crypto::SigningKey;
@@ -1395,7 +1422,9 @@ mod tests {
     use lp_core::model::{DeviceKeys, RosterOp};
     use lp_core::op::{OpVersion, SignedOp, create_versioned_roster_op};
     use lp_store::Store;
+    use spake2::{Ed25519Group, Identity, Password, Spake2};
     use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
 
     struct Dev {
         sk: SigningKey,
@@ -1802,6 +1831,159 @@ mod tests {
         .await;
         assert!(res.is_err());
         assert_eq!(*handler.0.lock().unwrap(), 0);
+        svc.shutdown();
+    }
+
+    type Answer = oneshot::Sender<Option<JoinAccept>>;
+
+    /// Hands each request to the test, which answers it when it wants to.
+    struct AskingHandler(mpsc::UnboundedSender<(JoinRequest, Answer)>);
+
+    impl InviteHandler for AskingHandler {
+        fn approve(
+            &self,
+            request: JoinRequest,
+        ) -> BoxFuture<std::result::Result<Option<JoinAccept>, String>> {
+            let (answer, answered) = oneshot::channel();
+            self.0.send((request, answer)).unwrap();
+            Box::pin(async { answered.await.map_err(|e| e.to_string()) })
+        }
+    }
+
+    fn join(svc: &SyncService, code: &'static str) -> JoinHandle<Result<JoinAccept>> {
+        let addr: SocketAddr = ([127, 0, 0, 1], svc.port()).into();
+        tokio::spawn(async move {
+            let d = Dev::new();
+            let version = OpVersion::V2;
+            pairing::join_via(&[addr], code, &d.sk, &d.noise, "Phone", "android", version).await
+        })
+    }
+
+    /// Waits until the running attempt is over, then returns the invite events sent so far as
+    /// (device joined, error or attempts left).
+    async fn invite_events(
+        svc: &SyncService,
+        events: &mut broadcast::Receiver<SyncEvent>,
+    ) -> Vec<(bool, String)> {
+        drop(svc.inner.pairing.lock().await);
+        let mut seen = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                SyncEvent::InviteFinished { device, error } => {
+                    seen.push((device.is_some(), error.unwrap_or_default()));
+                }
+                SyncEvent::InviteWrongCode { attempts_left } => {
+                    seen.push((false, attempts_left.to_string()));
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// An attempt that ends after a newer invite was opened leaves that invite alone.
+    #[tokio::test]
+    async fn an_old_pairing_attempt_does_not_close_a_newer_invite() {
+        let (svc, nk, proof, v, b) = service_of_a().await;
+        let mut events = svc.subscribe();
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let handler = Arc::new(AskingHandler(tx));
+
+        // Declined after invite B replaced invite A: B stays open and the UI hears nothing.
+        svc.start_invite("11111111".into(), handler.clone())
+            .unwrap();
+        let first = join(&svc, "11111111");
+        let (_, answer) = asked.recv().await.unwrap();
+        svc.start_invite("22222222".into(), handler.clone())
+            .unwrap();
+        answer.send(None).unwrap();
+        assert!(first.await.unwrap().is_err());
+        let seen = invite_events(&svc, &mut events).await;
+        assert!(svc.invite_active(), "the newer invite was closed: {seen:?}");
+        assert_eq!(seen, []);
+
+        // B still works. Joined after invite C replaced it: told, and C stays open.
+        let second = join(&svc, "22222222");
+        let (request, answer) = asked.recv().await.unwrap();
+        svc.start_invite("33333333".into(), handler.clone())
+            .unwrap();
+        let added = create_versioned_roster_op(
+            OpVersion::V2,
+            v,
+            &b.sk,
+            1,
+            &RosterOp::DeviceAdded {
+                keys: request.keys,
+                added_ms: 0,
+            },
+        )
+        .unwrap();
+        let accept = JoinAccept {
+            vault_id: v,
+            genesis: proof[0].clone(),
+            proof: [&proof[..], &[added]].concat(),
+            vk: vec![0; 32],
+            nk: nk.as_bytes().to_vec(),
+            inviter: proof[0].author(),
+            inviter_addrs: Vec::new(),
+        };
+        assert!(answer.send(Some(accept)).is_ok());
+        second.await.unwrap().unwrap();
+        let seen = invite_events(&svc, &mut events).await;
+        assert_eq!(seen, [(true, String::new())]);
+        assert!(svc.invite_active(), "the newer invite was closed");
+
+        // Declined after the invite was cancelled: the UI closes its request dialog on the event.
+        let third = join(&svc, "33333333");
+        let (_, answer) = asked.recv().await.unwrap();
+        svc.cancel_invite();
+        answer.send(None).unwrap();
+        assert!(third.await.unwrap().is_err());
+        let seen = invite_events(&svc, &mut events).await;
+        assert_eq!(seen, [(false, "declined".to_string())]);
+        svc.shutdown();
+    }
+
+    /// A wrong code tried against an invite that was replaced meanwhile does not use up one of
+    /// the new invite's attempts.
+    #[tokio::test]
+    async fn a_wrong_code_counts_only_against_its_own_invite() {
+        let (svc, ..) = service_of_a().await;
+        let mut events = svc.subscribe();
+        let handler = Arc::new(CountingHandler(Mutex::new(0)));
+        svc.start_invite("11111111".into(), handler.clone())
+            .unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", svc.port())).await.unwrap();
+        dial_preamble(&mut stream, protocol::PREAMBLE_PAIR)
+            .await
+            .unwrap();
+        let (_, msg_a) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(b"wrong"),
+            &Identity::new(b"lp-joiner"),
+            &Identity::new(b"lp-inviter"),
+        );
+        write_frame(&mut stream, &[OpVersion::V2.to_u8()])
+            .await
+            .unwrap();
+        write_frame(&mut stream, &msg_a).await.unwrap();
+        // The answer is computed from the first invite's code, so the attempt has read it.
+        let mut frame = Vec::new();
+        read_frame(&mut stream, &mut frame).await.unwrap();
+        svc.start_invite("22222222".into(), handler).unwrap();
+        write_frame(&mut stream, &[0; 32]).await.unwrap();
+        assert!(read_frame(&mut stream, &mut frame).await.is_err());
+
+        assert_eq!(invite_events(&svc, &mut events).await, []);
+        let failures = svc
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .invite
+            .as_ref()
+            .unwrap()
+            .failures;
+        assert_eq!(failures, 0);
         svc.shutdown();
     }
 }

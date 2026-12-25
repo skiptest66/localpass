@@ -75,14 +75,15 @@ Rules from the owner:
   (1a715f8): confirm first. Firefox is unmaintained (decision 0001).
 - Agents: Opus at medium effort, at most two at once; main session briefs, checks, re-runs verify. Run coding agents
   one at a time when they share the cargo workspace (parallel verifies see each other's half-done edits).
-Fixed 2026-12-25 (not committed): the `snapshot_tests` flake (6 of 80 runs, three tests found 0 conflicts instead of 1). A
+Fixed 2026-12-25 (56a3bb0): the `snapshot_tests` flake (6 of 80 runs, three tests found 0 conflicts instead of 1). A
   test race, not a product bug: background sync delivered the phone's edit before the laptop made its own. The tests now
   stop the phone's sync between the two edits (`edit_password_on_both`). With a forced 1 s delay the old tests failed 21 of
   24, the new ones 0 of 24; 150 normal runs passed, and `scripts/verify` passes.
-Open flakes in `crates/lp-engine/tests/scenario.rs` (reported by the fixing agent from repeated runs under load, not checked by the
-  main session): `approving_a_join_needs_a_grant_for_that_request_in_that_session` (`pending_join` times out after 20 s; look at
-  `pairing.try_lock()` in lp-sync's `handle_pairing`, which drops a second join silently) and `phone_home_work_story` line 263
-  (home already lists "Work Laptop").
+Fixed 2026-12-25 (lp-sync `service.rs`): an old pairing attempt that ended closed whatever invite was open, also a newer one, so
+  the new device was dropped (flaky `approving_a_join_needs_a_grant_for_that_request_in_that_session`: 23 of 1200 runs, 24 at a
+  time; 0 of 1200 after the fix). Invites now have an id; an attempt closes and counts wrong codes only for its own. Same for an
+  expired invite and the mDNS advertisement (that part has no test: mDNS is off in tests). `scripts/verify` passes.
+Open flake, not looked into: `phone_home_work_story` line 263 in `crates/lp-engine/tests/scenario.rs` (home already lists "Work Laptop").
 Gotcha: copies of this repo that share a CARGO_TARGET_DIR also share test binaries: touch the sources before each build.
 Flake seen once (2026-12-25): one extension test of 523, name not recorded, while cargo was compiling beside it; six more
   runs passed (three of them at the same time). Keep the whole output of `bun run test`, so the next one has a name.
