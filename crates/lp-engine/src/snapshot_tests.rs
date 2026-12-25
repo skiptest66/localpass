@@ -60,6 +60,27 @@ pub(crate) async fn sync(from: &Engine, to: &Engine) {
         .unwrap();
 }
 
+/// Concurrent edits of one password, both based on the value the two devices share now. The
+/// phone's sync is off meanwhile: a background session between the edits would deliver the first
+/// one, the second would then be based on it, and there would be no conflict.
+async fn edit_password_on_both(
+    phone: &Engine,
+    laptop: &Engine,
+    id: &str,
+    phone_pw: &str,
+    laptop_pw: &str,
+) {
+    assert!(
+        phone
+            .shut_down_service_and_wait(Duration::from_secs(10))
+            .await,
+        "sync sessions still running"
+    );
+    phone.update_login_password(id, phone_pw).unwrap();
+    laptop.update_login_password(id, laptop_pw).unwrap();
+    phone.start_sync().await.unwrap();
+}
+
 pub(crate) fn login(title: &str, password: &str) -> ItemInput {
     ItemInput {
         title: title.into(),
@@ -226,12 +247,14 @@ pub(crate) async fn rich_pair(pd: &Path, ld: &Path) -> (Engine, Engine, String, 
     // Concurrent edits of the same password on both devices: same base.
     sync(&phone, &laptop).await;
     laptop.catch_up().unwrap();
-    phone
-        .update_login_password(&shared, "phone-concurrent")
-        .unwrap();
-    laptop
-        .update_login_password(&shared, "laptop-concurrent")
-        .unwrap();
+    edit_password_on_both(
+        &phone,
+        &laptop,
+        &shared,
+        "phone-concurrent",
+        "laptop-concurrent",
+    )
+    .await;
     sync(&laptop, &phone).await;
     sync(&phone, &laptop).await;
     phone.catch_up().unwrap();
@@ -886,12 +909,14 @@ async fn the_unlocked_state_holds_no_plaintext_secret() {
     phone.passkey_create(&passkey_request()).unwrap();
     sync(&phone, &laptop).await;
     laptop.catch_up().unwrap();
-    phone
-        .update_login_password(&shared, "CANARY-pw-phone")
-        .unwrap();
-    laptop
-        .update_login_password(&shared, "CANARY-pw-laptop")
-        .unwrap();
+    edit_password_on_both(
+        &phone,
+        &laptop,
+        &shared,
+        "CANARY-pw-phone",
+        "CANARY-pw-laptop",
+    )
+    .await;
     sync(&laptop, &phone).await;
     sync(&phone, &laptop).await;
     phone.catch_up().unwrap();

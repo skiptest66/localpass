@@ -28,7 +28,7 @@ Done:
   sealed on a loaded machine; 170-178 and 920-946 ms on a quieter one. Compare builds only in alternating runs: low
   memory (WSL) once tripled the numbers.
 In progress: nothing half-done. Tasks 0-13 were pushed to `0.4.1` on 2026-12-25 (look at CI on PR #9).
-Next step: the Linux session below (the owner says "run the Linux checks"; write its results here, commit only when asked), then Task 14 and a fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
+Next step: the Linux session is done (results below). Next is Task 14 and a fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
 Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
   alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
 Waiting on: owner device checks for 0.4.1 (below). Owner: turn "start at login" on again in the installed LocalPass.
@@ -44,9 +44,7 @@ advisory job failed on RUSTSEC-2026-0717 (tao 0.37.1), fixed by tao 0.37.3, push
 on merge):
 - Owner device checks: Windows #2 Cancel with a browser waiting, #6 password after Hello for export/approve/quick
   unlock, #4 reboot / Fast Startup / sign-out / Win+L setting / "Lock and require password" / in-memory mode;
-  Android clippy for aarch64, fingerprint + reboot/screen-off password, `e2e/android.ts`; Linux Devices hide/unhide,
-  Cancel on a Brave Origin unlock, and with a release build `cat /proc/$(pidof localpass)/coredump_filter` shows
-  00000000 and "Scan QR on screen" still works (Task 12). Then set plan statuses in docs/plans/README.md.
+  Android clippy for aarch64, fingerprint + reboot/screen-off password, `e2e/android.ts`. The Linux ones are done (below). Then set plan statuses in docs/plans/README.md.
 - Owner to review decisions 0002 (quick-unlock password rules) and 0003 (notes sealed, out of search; draft).
 Linux session on the owner's CachyOS laptop (after the push), in this order:
 1. `git switch 0.4.1 && git pull`
@@ -60,12 +58,32 @@ Linux session on the owner's CachyOS laptop (after the push), in this order:
 7. `cd extension && bun install`, then `cargo build -p lp-broker --examples && bun run build --e2e && bun run e2e/run.ts`
    and `bun run e2e/passkeys.ts` (on Linux they use a throwaway home and profile).
 8. Owner: Devices hide/unhide, and Cancel on a Brave Origin unlock.
+Results of the Linux session (2026-12-25, CachyOS, at dbffa9d; built in `target/linux-checks`, because the owner's running app
+and Brave Origin use `target/debug/localpass`):
+- 1 up to date. 3 pass: marker found once with the default filter, 0 times with filter 0 (registers and vdso pages stay).
+- 2: `scripts/verify` FAILED at one lp-engine test (flake below). Each step passed when run on its own afterwards: Rust 630
+  passed, 5 ignored; extension type-check and tests 518 passed, 5 skipped; app build and tests 48 passed, 9 skipped.
+- 6 pass: lock and auto-lock (1 min), window hidden and shown: one reload each, the unlock screen, window state kept.
+- 7 pass with Brave Origin: `run.ts` 85 ok, `passkeys.ts` 33 ok.
+- 4 pass: the release build, its WebKitNetworkProcess and WebKitWebProcess all show 00000000.
+- 5 pass (owner, release build): "Scan QR on screen" works; no screenshot file was left.
+- 8 pass (owner): Devices hide/unhide (release build); Cancel and Esc on a Brave Origin unlock (debug build, throwaway
+  browser profile): cancelled, vault locked, window hidden again, a later unlock fills nothing.
+- Test profiles, vaults and keyring entries were removed. `target/linux-checks` (8.6 GB) is kept for the next run.
 Rules from the owner:
 - Fixes go on `0.4.1`. Tag/release ONLY on request; re-releasing 0.4.1 means deleting the pushed v0.4.1 tag
   (1a715f8): confirm first. Firefox is unmaintained (decision 0001).
 - Agents: Opus at medium effort, at most two at once; main session briefs, checks, re-runs verify. Run coding agents
   one at a time when they share the cargo workspace (parallel verifies see each other's half-done edits).
-Flake seen once: lp-engine `snapshot_tests::source_devices_are_provenance_and_never_members` (left 0 right 1).
+Fixed 2026-12-25 (not committed): the `snapshot_tests` flake (6 of 80 runs, three tests found 0 conflicts instead of 1). A
+  test race, not a product bug: background sync delivered the phone's edit before the laptop made its own. The tests now
+  stop the phone's sync between the two edits (`edit_password_on_both`). With a forced 1 s delay the old tests failed 21 of
+  24, the new ones 0 of 24; 150 normal runs passed, and `scripts/verify` passes.
+Open flakes in `crates/lp-engine/tests/scenario.rs` (reported by the fixing agent from repeated runs under load, not checked by the
+  main session): `approving_a_join_needs_a_grant_for_that_request_in_that_session` (`pending_join` times out after 20 s; look at
+  `pairing.try_lock()` in lp-sync's `handle_pairing`, which drops a second join silently) and `phone_home_work_story` line 263
+  (home already lists "Work Laptop").
+Gotcha: copies of this repo that share a CARGO_TARGET_DIR also share test binaries: touch the sources before each build.
 Flake seen once (2026-12-25): one extension test of 523, name not recorded, while cargo was compiling beside it; six more
   runs passed (three of them at the same time). Keep the whole output of `bun run test`, so the next one has a name.
 Gotcha: local makepkg keeps a mirror in packaging/arch/localpass/ (git-ignored); delete it after switching branches.
