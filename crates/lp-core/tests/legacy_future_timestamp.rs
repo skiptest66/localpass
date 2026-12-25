@@ -28,25 +28,32 @@ fn an_edit_made_later_with_a_correct_clock_becomes_the_current_value() {
     let now_ms = 1_800_000_000_000u64;
     let item = ItemId(uuid::Uuid::from_u128(1));
     let (wrong_clock_device, good_device) = (DeviceId([1; 32]), DeviceId([2; 32]));
-    let mut state = VaultState::default();
+    let mut state = VaultState::new().unwrap();
 
     // A device whose clock is one year ahead saves a password.
     let ahead = Hlc {
         wall_ms: now_ms + 365 * 24 * 60 * 60 * 1000,
         counter: 0,
     };
-    state.apply(wrong_clock_device, 1, &set(item, ahead, "old"));
+    state
+        .apply(wrong_clock_device, 1, &set(item, ahead, "old"))
+        .unwrap();
 
     // Another device sees that op (the clock ignores the far-future time, by design) and the
     // user then changes the password there.
     let mut clock = HlcClock::default();
     clock.observe(ahead, now_ms);
     let later = clock.tick(now_ms + 60_000);
-    state.apply(good_device, 1, &set(item, later, "new"));
+    state
+        .apply(good_device, 1, &set(item, later, "new"))
+        .unwrap();
 
     assert_eq!(
-        state.items[&item].text(keys::PASSWORD),
-        Some("new"),
+        *state
+            .reveal(&state.items[&item], keys::PASSWORD)
+            .unwrap()
+            .unwrap(),
+        FieldValue::Text("new".into()),
         "the user's later change was saved but the old value still wins"
     );
 }

@@ -33,8 +33,10 @@ fn set(item: ItemId, time: LogicalTime, key: &str, value: &str) -> DataOp<Logica
     }
 }
 
-fn password(state: &VaultState, item: ItemId) -> Option<&str> {
-    state.items.get(&item).and_then(|i| i.text(keys::PASSWORD))
+fn password(state: &VaultState, item: ItemId) -> Option<String> {
+    let it = state.items.get(&item)?;
+    let v = state.reveal(it, keys::PASSWORD).unwrap()?;
+    v.as_text().map(str::to_owned)
 }
 
 /// B-1, format 2: a device with a clock a year ahead saves a password; another device sees it
@@ -58,14 +60,19 @@ fn v2_a_later_edit_with_a_correct_clock_wins_over_a_far_future_wall_time() {
         [(&old, wrong_clock_device), (&new, good_device)],
         [(&new, good_device), (&old, wrong_clock_device)],
     ] {
-        let mut state = VaultState::default();
+        let mut state = VaultState::new().unwrap();
         for (op, author) in order {
-            state.apply(author, 1, op);
+            state.apply(author, 1, op).unwrap();
         }
-        assert_eq!(password(&state, item), Some("new"));
+        assert_eq!(password(&state, item).as_deref(), Some("new"));
         let history: Vec<_> = state.items[&item]
             .history(keys::PASSWORD)
-            .map(|e| e.value.clone())
+            .map(|e| {
+                (*state
+                    .open_entry(&state.items[&item], keys::PASSWORD, e)
+                    .unwrap())
+                .clone()
+            })
             .collect();
         assert_eq!(history, vec![FieldValue::Text("old".into())]);
         // Format 2 wall times are never reported as suspicious: they order nothing.
@@ -76,24 +83,28 @@ fn v2_a_later_edit_with_a_correct_clock_wins_over_a_far_future_wall_time() {
 #[test]
 fn equal_lamports_tie_break_by_author_then_seq() {
     let item = ItemId(uuid::Uuid::from_u128(2));
-    let mut s = VaultState::default();
+    let mut s = VaultState::new().unwrap();
     // Same Lamport value; wall times deliberately in the opposite order.
-    s.apply(dev(2), 1, &set(item, at(5, 1), keys::PASSWORD, "author 2"));
+    s.apply(dev(2), 1, &set(item, at(5, 1), keys::PASSWORD, "author 2"))
+        .unwrap();
     s.apply(
         dev(1),
         9,
         &set(item, at(5, 999), keys::PASSWORD, "author 1"),
-    );
-    assert_eq!(password(&s, item), Some("author 2"));
+    )
+    .unwrap();
+    assert_eq!(password(&s, item).as_deref(), Some("author 2"));
     s.apply(
         dev(2),
         3,
         &set(item, at(5, 0), keys::PASSWORD, "author 2 seq 3"),
-    );
-    assert_eq!(password(&s, item), Some("author 2 seq 3"));
+    )
+    .unwrap();
+    assert_eq!(password(&s, item).as_deref(), Some("author 2 seq 3"));
     // A higher Lamport value beats any author.
-    s.apply(dev(1), 10, &set(item, at(6, 0), keys::PASSWORD, "higher"));
-    assert_eq!(password(&s, item), Some("higher"));
+    s.apply(dev(1), 10, &set(item, at(6, 0), keys::PASSWORD, "higher"))
+        .unwrap();
+    assert_eq!(password(&s, item).as_deref(), Some("higher"));
 
     let stamp = |author: u8, seq, lamport, wall| Stamp {
         time: OpTime::Logical(at(lamport, wall)),
@@ -108,19 +119,22 @@ fn equal_lamports_tie_break_by_author_then_seq() {
 #[test]
 fn out_of_range_lamports_are_ignored_and_listed() {
     let item = ItemId(uuid::Uuid::from_u128(3));
-    let mut s = VaultState::default();
-    s.apply(dev(1), 1, &set(item, at(3, NOW), keys::PASSWORD, "kept"));
+    let mut s = VaultState::new().unwrap();
+    s.apply(dev(1), 1, &set(item, at(3, NOW), keys::PASSWORD, "kept"))
+        .unwrap();
     for (seq, lamport) in [(1u64, 0u64), (2, MAX_LAMPORT + 1), (3, u64::MAX)] {
         s.apply(
             dev(2),
             seq,
             &set(item, at(lamport, NOW), keys::PASSWORD, "hostile"),
-        );
+        )
+        .unwrap();
         s.apply(
             dev(2),
             seq,
             &set(item, at(lamport, NOW), keys::PASSWORD, "hostile"),
-        );
+        )
+        .unwrap();
     }
     s.apply(
         dev(2),
@@ -129,8 +143,9 @@ fn out_of_range_lamports_are_ignored_and_listed() {
             item,
             hlc: at(0, NOW),
         },
-    );
-    assert_eq!(password(&s, item), Some("kept"));
+    )
+    .unwrap();
+    assert_eq!(password(&s, item).as_deref(), Some("kept"));
     assert_eq!(s.items[&item].history(keys::PASSWORD).count(), 0);
     assert!(s.purged.is_empty());
     assert_eq!(s.out_of_range.len(), 4);
@@ -144,8 +159,9 @@ fn out_of_range_lamports_are_ignored_and_listed() {
         dev(3),
         1,
         &set(item, at(MAX_LAMPORT, NOW), keys::PASSWORD, "max"),
-    );
-    assert_eq!(password(&s, item), Some("max"));
+    )
+    .unwrap();
+    assert_eq!(password(&s, item).as_deref(), Some("max"));
     assert_eq!(s.max_lamport(), MAX_LAMPORT);
 }
 
@@ -179,27 +195,31 @@ fn legacy_reader_flags_far_future_values_for_review() {
         }],
     };
     let day = 24 * 60 * 60 * 1000;
-    let mut s = VaultState::default();
+    let mut s = VaultState::new().unwrap();
     s.apply(
         dev(1),
         1,
         &legacy(NOW + YEAR_MS, keys::PASSWORD, "ahead", item),
-    );
+    )
+    .unwrap();
     s.apply(
         dev(2),
         1,
         &legacy(NOW + 60_000, keys::PASSWORD, "later edit", item),
-    );
+    )
+    .unwrap();
     s.apply(
         dev(2),
         2,
         &legacy(NOW + day, keys::TITLE, "exactly 24 h", item),
-    );
+    )
+    .unwrap();
     s.apply(
         dev(3),
         1,
         &legacy(NOW + day + 1, keys::USERNAME, "just over", other),
-    );
+    )
+    .unwrap();
     let flagged = future_dated_entries(&s, NOW);
     let mut expected = vec![
         FutureDated {
@@ -227,7 +247,7 @@ fn legacy_reader_flags_far_future_values_for_review() {
     assert_eq!(flagged, expected);
     // Legacy ordering is unchanged: the far-future value is still the selected one, and the
     // later edit is kept as an alternative.
-    assert_eq!(password(&s, item), Some("ahead"));
+    assert_eq!(password(&s, item).as_deref(), Some("ahead"));
     assert_eq!(s.items[&item].history(keys::PASSWORD).count(), 1);
     // With a clock that has caught up, nothing is flagged.
     assert!(future_dated_entries(&s, NOW + 2 * YEAR_MS).is_empty());
@@ -246,7 +266,9 @@ fn snapshot(s: &VaultState) -> (Snapshot, Vec<ItemId>, Vec<OpRef>) {
                 .map(|(k, v)| {
                     (
                         k.clone(),
-                        v.iter().map(|e| (e.stamp, e.value.clone())).collect(),
+                        v.iter()
+                            .map(|e| (e.stamp, (*s.open_entry(it, k, e).unwrap()).clone()))
+                            .collect(),
                     )
                 })
                 .collect();
@@ -320,13 +342,13 @@ proptest! {
     #[test]
     fn v2_apply_order_and_duplicates_do_not_matter(ops in arb_ops(), seed in any::<u64>()) {
         let ops = numbered(ops);
-        let mut forward = VaultState::default();
-        for (a, s, op) in &ops { forward.apply(*a, *s, op); }
+        let mut forward = VaultState::new().unwrap();
+        for (a, s, op) in &ops { forward.apply(*a, *s, op).unwrap(); }
         let mut shuffled = ops.clone();
         shuffle(&mut shuffled, seed);
-        let mut other = VaultState::default();
-        for (a, s, op) in &shuffled { other.apply(*a, *s, op); }
-        for (a, s, op) in shuffled.iter().rev() { other.apply(*a, *s, op); }
+        let mut other = VaultState::new().unwrap();
+        for (a, s, op) in &shuffled { other.apply(*a, *s, op).unwrap(); }
+        for (a, s, op) in shuffled.iter().rev() { other.apply(*a, *s, op).unwrap(); }
         prop_assert_eq!(snapshot(&forward), snapshot(&other));
     }
 
@@ -341,10 +363,10 @@ proptest! {
         let ops = numbered(ops);
         let item = ItemId(uuid::Uuid::from_u128(1));
         let mut clock = LamportClock::new(start);
-        let mut state = VaultState::default();
+        let mut state = VaultState::new().unwrap();
         for (a, s, op) in &ops {
             if let Some(t) = op.time() { clock.observe(t.lamport); }
-            state.apply(*a, *s, op);
+            state.apply(*a, *s, op).unwrap();
         }
         if clock.last() == MAX_LAMPORT {
             // Only an op at exactly the limit gets here; the next write refuses explicitly.
@@ -362,8 +384,8 @@ proptest! {
             }
         }
         if !state.purged.contains_key(&item) {
-            state.apply(me, 1, &set(item, time, keys::PASSWORD, "mine"));
-            prop_assert_eq!(password(&state, item), Some("mine"));
+            state.apply(me, 1, &set(item, time, keys::PASSWORD, "mine")).unwrap();
+            prop_assert_eq!(password(&state, item), Some("mine".to_string()));
         }
     }
 }

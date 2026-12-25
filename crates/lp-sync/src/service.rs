@@ -228,15 +228,21 @@ pub struct SyncAttempt {
 }
 
 struct Invite {
+    /// Tells a pairing attempt whether the open invite is still the one it began under.
+    id: u64,
     code: String,
     expires: Instant,
     failures: u32,
     handler: Arc<dyn InviteHandler>,
+    /// Held by the running attempt: one at a time per invite.
+    attempt: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct State {
     peers: BTreeMap<PeerKey, PeerEntry>,
     invite: Option<Invite>,
+    /// Id of the latest invite.
+    last_invite: u64,
     ips: Vec<IpAddr>,
     addrbook_at: Option<Instant>,
     epoch: u64,
@@ -287,7 +293,9 @@ struct Inner {
     inbound_by_ip: Arc<PerIp>,
     outbound: Semaphore,
     discovery_outbound: Semaphore,
-    pairing: tokio::sync::Mutex<()>,
+    /// Id of the latest invite that was cancelled or replaced; attempts that began under it or an
+    /// earlier one end. Expiry does not count. Changed only under the state lock.
+    invites_over: watch::Sender<u64>,
     discovery: Option<Discovery>,
     shutdown: watch::Sender<bool>,
     /// Sessions now running (dials, inbound connections, `sync_with`) and whether new ones are
@@ -354,6 +362,7 @@ impl SyncService {
             state: Mutex::new(State {
                 peers,
                 invite: None,
+                last_invite: 0,
                 ips: netutil::local_ips(),
                 addrbook_at: None,
                 epoch: 0,
@@ -364,7 +373,7 @@ impl SyncService {
             inbound_by_ip: Arc::new(PerIp::default()),
             outbound: Semaphore::new(MAX_OUTBOUND),
             discovery_outbound: Semaphore::new(MAX_DISCOVERY_OUTBOUND),
-            pairing: tokio::sync::Mutex::new(()),
+            invites_over: watch::Sender::new(0),
             discovery,
             shutdown,
             sessions: watch::Sender::new(Sessions::default()),
@@ -511,24 +520,38 @@ impl SyncService {
         Ok(())
     }
 
-    /// Opens an invite for `code` (see [`pairing`]). Replaces any open invite.
+    /// Opens an invite for `code` (see [`pairing`]). Replaces any open invite and ends the
+    /// attempts that began under earlier ones, unless already approved.
     pub fn start_invite(&self, code: String, handler: Arc<dyn InviteHandler>) -> Result<()> {
+        // Advertised under the lock, so closing an older invite cannot withdraw this one's.
+        let mut st = self.inner.state.lock().expect("state");
+        // Checked under the lock, so `shutdown` either is seen here or closes this invite.
+        if self.inner.is_shutdown() {
+            return Err(SyncError::Protocol("sync is stopping".into()));
+        }
         if let Some(d) = &self.inner.discovery
             && d.advertise_pairing(self.inner.port).is_err()
         {
             warn!("could not advertise the invite; joiner must use the address or QR code");
         }
-        self.inner.state.lock().expect("state").invite = Some(Invite {
+        self.inner.invites_over.send_replace(st.last_invite);
+        st.last_invite += 1;
+        st.invite = Some(Invite {
+            id: st.last_invite,
             code,
             expires: Instant::now() + pairing::INVITE_TTL,
             failures: 0,
             handler,
+            attempt: Arc::default(),
         });
         Ok(())
     }
 
+    /// Closes the invite and ends its attempts, unless already approved.
     pub fn cancel_invite(&self) {
-        self.inner.close_invite();
+        let mut st = self.inner.state.lock().expect("state");
+        self.inner.invites_over.send_replace(st.last_invite);
+        self.inner.close_invite(&mut st);
     }
 
     pub fn invite_active(&self) -> bool {
@@ -607,13 +630,17 @@ impl SyncService {
         self.inner.sessions.borrow().open
     }
 
+    /// Stops the loops and ends the open invite with its attempts like [`Self::cancel_invite`];
+    /// sessions already running end by themselves.
     pub fn shutdown(&self) {
-        let _ = self.inner.shutdown.send(true);
+        // Set even without a receiver: `start_invite` and `is_shutdown` read it.
+        self.inner.shutdown.send_replace(true);
         self.inner.outbound.close();
         self.inner.discovery_outbound.close();
         for t in self.tasks.lock().expect("tasks").drain(..) {
             t.abort();
         }
+        self.cancel_invite();
         if let Some(d) = &self.inner.discovery {
             d.shutdown();
         }
@@ -918,6 +945,9 @@ impl Inner {
             }
             let epoch_stale = self.discovery.is_some() && st.epoch != epoch_of(now_ms());
             let expired = st.invite.as_ref().is_some_and(|i| i.expires <= now);
+            if expired {
+                self.close_invite(&mut st);
+            }
             let addrbook_due = st
                 .addrbook_at
                 .is_none_or(|t| now.duration_since(t) >= self.config.addrbook_every);
@@ -934,7 +964,6 @@ impl Inner {
             self.advertise();
         }
         if expired {
-            self.close_invite();
             self.emit(SyncEvent::InviteFinished {
                 device: None,
                 error: Some("invite expired".into()),
@@ -1280,22 +1309,25 @@ impl Inner {
         }
     }
 
-    fn close_invite(&self) {
-        self.state.lock().expect("state").invite = None;
+    /// Takes the locked state, so that no newer invite can open between the caller's check, the
+    /// change and the end of the advertisement.
+    fn close_invite(&self, st: &mut State) {
+        st.invite = None;
         if let Some(d) = &self.discovery {
             d.stop_pairing();
         }
     }
 
     async fn handle_pairing(self: &Arc<Self>, stream: TcpStream) {
-        let Ok(_guard) = self.pairing.try_lock() else {
-            return;
-        };
-        let (code, handler) = {
+        let (id, code, handler, _attempt) = {
             let st = self.state.lock().expect("state");
             match &st.invite {
                 Some(inv) if inv.expires > Instant::now() => {
-                    (inv.code.clone(), inv.handler.clone())
+                    // Taken under the state lock: an attempt closes its invite before it lets go.
+                    let Ok(attempt) = inv.attempt.clone().try_lock_owned() else {
+                        return;
+                    };
+                    (inv.id, inv.code.clone(), inv.handler.clone(), attempt)
                 }
                 _ => return,
             }
@@ -1308,9 +1340,18 @@ impl Inner {
             handler: handler.as_ref(),
             version: self.replica.op_version(),
         };
-        match pairing::run_inviter(stream, &params).await {
+        let mut over = self.invites_over.subscribe();
+        let invite_over = async move {
+            let _ = over.wait_for(|last| *last >= id).await;
+        };
+        match pairing::run_inviter(stream, &params, invite_over).await {
             Ok(device) => {
-                self.close_invite();
+                {
+                    let mut st = self.state.lock().expect("state");
+                    if st.invite.as_ref().is_some_and(|inv| inv.id == id) {
+                        self.close_invite(&mut st);
+                    }
+                }
                 info!("device joined");
                 self.emit(SyncEvent::InviteFinished {
                     device: Some(device),
@@ -1322,16 +1363,17 @@ impl Inner {
             Err(InviteFailure::WrongCode) => {
                 let left = {
                     let mut st = self.state.lock().expect("state");
-                    match st.invite.as_mut() {
-                        Some(inv) => {
-                            inv.failures += 1;
-                            MAX_FAILED_ATTEMPTS.saturating_sub(inv.failures)
-                        }
-                        None => 0,
+                    let Some(inv) = st.invite.as_mut().filter(|inv| inv.id == id) else {
+                        return;
+                    };
+                    inv.failures += 1;
+                    let left = MAX_FAILED_ATTEMPTS.saturating_sub(inv.failures);
+                    if left == 0 {
+                        self.close_invite(&mut st);
                     }
+                    left
                 };
                 if left == 0 {
-                    self.close_invite();
                     self.emit(SyncEvent::InviteFinished {
                         device: None,
                         error: Some("too many wrong codes; start a new invite".into()),
@@ -1343,7 +1385,13 @@ impl Inner {
                 }
             }
             Err(InviteFailure::Declined) => {
-                self.close_invite();
+                {
+                    let mut st = self.state.lock().expect("state");
+                    if st.invite.as_ref().is_some_and(|inv| inv.id != id) {
+                        return; // The event would close the newer invite's dialog.
+                    }
+                    self.close_invite(&mut st);
+                }
                 self.emit(SyncEvent::InviteFinished {
                     device: None,
                     error: Some("declined".into()),
@@ -1388,6 +1436,7 @@ mod tests {
     }
 
     use crate::channel::SecureChannel;
+    use crate::framing::{read_frame, write_frame};
     use crate::pairing::{BoxFuture, JoinAccept, JoinRequest};
     use crate::protocol::{Auth, PROTO_VERSION, State, SyncMsg, dial_preamble, sync_prologue};
     use lp_core::crypto::SigningKey;
@@ -1395,7 +1444,9 @@ mod tests {
     use lp_core::model::{DeviceKeys, RosterOp};
     use lp_core::op::{OpVersion, SignedOp, create_versioned_roster_op};
     use lp_store::Store;
+    use spake2::{Ed25519Group, Identity, Password, Spake2};
     use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
 
     struct Dev {
         sk: SigningKey,
@@ -1802,6 +1853,393 @@ mod tests {
         .await;
         assert!(res.is_err());
         assert_eq!(*handler.0.lock().unwrap(), 0);
+        svc.shutdown();
+    }
+
+    type Answer = oneshot::Sender<Option<JoinAccept>>;
+
+    /// Hands each request to the test, which answers it when it wants to.
+    struct AskingHandler(mpsc::UnboundedSender<(JoinRequest, Answer)>);
+
+    impl InviteHandler for AskingHandler {
+        fn approve(
+            &self,
+            request: JoinRequest,
+        ) -> BoxFuture<std::result::Result<Option<JoinAccept>, String>> {
+            let (answer, answered) = oneshot::channel();
+            self.0.send((request, answer)).unwrap();
+            Box::pin(async { answered.await.map_err(|e| e.to_string()) })
+        }
+    }
+
+    fn join(port: u16, code: &'static str) -> JoinHandle<Result<JoinAccept>> {
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        tokio::spawn(async move {
+            let d = Dev::new();
+            let version = OpVersion::V2;
+            pairing::join_via(&[addr], code, &d.sk, &d.noise, "Phone", "android", version).await
+        })
+    }
+
+    async fn soon<F: Future>(what: F) -> F::Output {
+        timeout(Duration::from_secs(5), what)
+            .await
+            .expect("in time")
+    }
+
+    /// The payload for an approved `request`: device `b` of [`service_of_a`] admits the joiner.
+    fn accepted(request: JoinRequest, nk: &Key32, proof: &[SignedOp], b: &Dev) -> JoinAccept {
+        let v = proof[0].header().vault_id;
+        let added = RosterOp::DeviceAdded {
+            keys: request.keys,
+            added_ms: 0,
+        };
+        let added = create_versioned_roster_op(OpVersion::V2, v, &b.sk, 1, &added).unwrap();
+        JoinAccept {
+            vault_id: v,
+            genesis: proof[0].clone(),
+            proof: [proof, &[added]].concat(),
+            vk: vec![0; 32],
+            nk: nk.as_bytes().to_vec(),
+            inviter: proof[0].author(),
+            inviter_addrs: Vec::new(),
+        }
+    }
+
+    /// Stands between one joiner and the service, to stop an attempt at a known step.
+    struct Relay {
+        port: u16,
+        /// How many bytes from the joiner may pass in all.
+        limit: watch::Sender<usize>,
+        /// True once the joiner has sent something that may not pass.
+        held: watch::Receiver<bool>,
+    }
+
+    async fn relay(svc: &SyncService, limit: usize) -> Relay {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = ("127.0.0.1", svc.port());
+        let (limit, mut allowed) = watch::channel(limit);
+        let (holding, held) = watch::channel(false);
+        tokio::spawn(async move {
+            let (joiner, _) = listener.accept().await.unwrap();
+            let (mut from_joiner, mut to_joiner) = joiner.into_split();
+            let service = TcpStream::connect(service).await.unwrap();
+            let (mut from_service, mut to_service) = service.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_service, &mut to_joiner).await;
+            });
+            let (mut buf, mut sent) = ([0u8; 4096], 0);
+            while let Ok(n @ 1..) = from_joiner.read(&mut buf).await {
+                let mut rest = &buf[..n];
+                while !rest.is_empty() {
+                    let pass = rest.len().min(allowed.borrow().saturating_sub(sent));
+                    if pass == 0 {
+                        holding.send_replace(true);
+                        if allowed.wait_for(|limit| *limit > sent).await.is_err() {
+                            return;
+                        }
+                    }
+                    if to_service.write_all(&rest[..pass]).await.is_err() {
+                        return;
+                    }
+                    sent += pass;
+                    rest = &rest[pass..];
+                }
+            }
+        });
+        Relay { port, limit, held }
+    }
+
+    /// Waits until no attempt is running, then returns the invite events sent so far as
+    /// (device joined, error or attempts left).
+    async fn invite_events(
+        svc: &SyncService,
+        events: &mut broadcast::Receiver<SyncEvent>,
+    ) -> Vec<(bool, String)> {
+        let mut sessions = svc.inner.sessions.subscribe();
+        soon(sessions.wait_for(|s| s.open == 0)).await.unwrap();
+        let mut seen = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                SyncEvent::InviteFinished { device, error } => {
+                    seen.push((device.is_some(), error.unwrap_or_default()));
+                }
+                SyncEvent::InviteWrongCode { attempts_left } => {
+                    seen.push((false, attempts_left.to_string()));
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// An attempt that ends after a newer invite was opened leaves that invite alone, and does
+    /// not keep its joiner waiting.
+    #[tokio::test]
+    async fn an_old_pairing_attempt_does_not_close_a_newer_invite() {
+        let (svc, nk, proof, _, b) = service_of_a().await;
+        let mut events = svc.subscribe();
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let handler = Arc::new(AskingHandler(tx));
+
+        // One attempt at a time: a second joiner of invite A gets nowhere.
+        svc.start_invite("11111111".into(), handler.clone())
+            .unwrap();
+        let first = join(svc.port(), "11111111");
+        let (_, unanswered) = soon(asked.recv()).await.unwrap();
+        assert!(soon(join(svc.port(), "11111111")).await.unwrap().is_err());
+        assert!(asked.try_recv().is_err());
+
+        // Invite B replaces A: A's joiner is refused though nobody answered, B stays open and the
+        // UI hears nothing.
+        svc.start_invite("22222222".into(), handler.clone())
+            .unwrap();
+        let err = soon(first).await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("not approved"), "{err:?}");
+        assert!(unanswered.is_closed(), "the question was withdrawn");
+        assert_eq!(invite_events(&svc, &mut events).await, []);
+        assert!(svc.invite_active(), "the newer invite was closed");
+
+        // B still works. Its joiner is approved, then invite C replaces B before `Done` arrives.
+        let relay = relay(&svc, usize::MAX).await;
+        let second = join(relay.port, "22222222");
+        let (request, answer) = soon(asked.recv()).await.unwrap();
+        relay.limit.send_replace(0);
+        assert!(
+            answer
+                .send(Some(accepted(request, &nk, &proof, &b)))
+                .is_ok()
+        );
+        soon(second).await.unwrap().unwrap();
+        svc.start_invite("33333333".into(), handler).unwrap();
+
+        // C's joiner is asked about while B's attempt still waits for `Done`, which then counts.
+        let third = join(svc.port(), "33333333");
+        let (_, unanswered) = soon(asked.recv()).await.unwrap();
+        assert_eq!(svc.sessions_running(), 2, "B's attempt is still running");
+        relay.limit.send_replace(usize::MAX);
+        soon(async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                SyncEvent::InviteFinished {
+                    device: Some(_),
+                    ..
+                }
+            ) {}
+        })
+        .await;
+        assert!(svc.invite_active(), "the newer invite was closed");
+
+        // Cancelled while waiting: the UI closes its request dialog on the event.
+        svc.cancel_invite();
+        assert!(soon(third).await.unwrap().is_err());
+        assert!(unanswered.is_closed(), "the question was withdrawn");
+        let seen = invite_events(&svc, &mut events).await;
+        assert_eq!(seen, [(false, "declined".to_string())]);
+        svc.shutdown();
+    }
+
+    /// Closing an invite ends its attempt at once in every step before the request: the user is
+    /// never asked, the UI hears nothing, and the next invite works.
+    #[tokio::test]
+    async fn an_attempt_whose_invite_is_closed_never_asks() {
+        let (svc, nk, proof, _, b) = service_of_a().await;
+        let mut events = svc.subscribe();
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let handler = Arc::new(AskingHandler(tx));
+        // The joiner's bytes up to its SPAKE2 message, its confirmation and the end of the Noise
+        // handshake; the service then waits for the next one.
+        for limit in [42, 76, 192] {
+            for replaced in [false, true] {
+                svc.start_invite("11111111".into(), handler.clone())
+                    .unwrap();
+                let mut relay = relay(&svc, limit).await;
+                let old = join(relay.port, "11111111");
+                soon(relay.held.wait_for(|held| *held)).await.unwrap();
+                if replaced {
+                    svc.start_invite("22222222".into(), handler.clone())
+                        .unwrap();
+                } else {
+                    svc.cancel_invite();
+                }
+                // The rest of the old joiner's messages arrive now.
+                relay.limit.send_replace(usize::MAX);
+                tokio::select! {
+                    _ = asked.recv() => panic!("asked for a closed invite"),
+                    joined = soon(old) => assert!(joined.unwrap().is_err()),
+                }
+                if replaced {
+                    let new = join(svc.port(), "22222222");
+                    let (request, answer) = soon(asked.recv()).await.unwrap();
+                    assert!(
+                        answer
+                            .send(Some(accepted(request, &nk, &proof, &b)))
+                            .is_ok()
+                    );
+                    soon(new).await.unwrap().unwrap();
+                }
+                let seen = invite_events(&svc, &mut events).await;
+                let expected = [(true, String::new())];
+                assert_eq!(seen, expected[..usize::from(replaced)], "{limit}");
+                assert!(asked.try_recv().is_err(), "asked for a closed invite");
+            }
+        }
+        svc.shutdown();
+    }
+
+    /// Shutting the service down ends an attempt like a cancel does, also while it waits for the
+    /// answer, and leaves no invite for a connection accepted just before.
+    #[tokio::test]
+    async fn shutting_down_ends_pairing_attempts() {
+        for limit in [42, 76, 192, usize::MAX] {
+            let (svc, ..) = service_of_a().await;
+            let mut events = svc.subscribe();
+            let (tx, mut asked) = mpsc::unbounded_channel();
+            let handler = Arc::new(AskingHandler(tx));
+            svc.start_invite("11111111".into(), handler.clone())
+                .unwrap();
+            let mut relay = relay(&svc, limit).await;
+            let joined = join(relay.port, "11111111");
+            let unanswered = if limit == usize::MAX {
+                Some(soon(asked.recv()).await.unwrap().1)
+            } else {
+                soon(relay.held.wait_for(|held| *held)).await.unwrap();
+                None
+            };
+
+            svc.shutdown();
+            assert!(svc.inner.state.lock().unwrap().invite.is_none());
+            assert!(svc.start_invite("22222222".into(), handler).is_err());
+            relay.limit.send_replace(usize::MAX);
+            let err = tokio::select! {
+                Some(_) = asked.recv() => panic!("asked after the shutdown"),
+                joined = soon(joined) => joined.unwrap().unwrap_err(),
+            };
+            let seen = invite_events(&svc, &mut events).await;
+            if let Some(unanswered) = unanswered {
+                assert!(err.to_string().contains("not approved"), "{err:?}");
+                assert!(unanswered.is_closed(), "the question was withdrawn");
+                assert_eq!(seen, [(false, "declined".to_string())]);
+            } else {
+                assert_eq!(seen, [], "{limit}");
+            }
+        }
+    }
+
+    /// Once approved, the device is recorded, so neither a cancel nor a shutdown keeps it from its
+    /// keys any more.
+    #[tokio::test]
+    async fn an_approved_join_completes_after_a_cancel_or_shutdown() {
+        for close in [SyncService::cancel_invite, SyncService::shutdown] {
+            let (svc, nk, proof, _, b) = service_of_a().await;
+            let mut events = svc.subscribe();
+            let (tx, mut asked) = mpsc::unbounded_channel();
+            svc.start_invite("11111111".into(), Arc::new(AskingHandler(tx)))
+                .unwrap();
+            let mut relay = relay(&svc, usize::MAX).await;
+            let joined = join(relay.port, "11111111");
+            let (request, answer) = soon(asked.recv()).await.unwrap();
+            relay.limit.send_replace(0);
+            assert!(
+                answer
+                    .send(Some(accepted(request, &nk, &proof, &b)))
+                    .is_ok()
+            );
+            soon(relay.held.wait_for(|held| *held)).await.unwrap(); // `Done`
+
+            close(&svc);
+            relay.limit.send_replace(usize::MAX);
+            soon(joined).await.unwrap().unwrap();
+            let seen = invite_events(&svc, &mut events).await;
+            assert_eq!(seen, [(true, String::new())]);
+        }
+    }
+
+    /// Expiry alone does not end a running attempt; the next invite does.
+    #[tokio::test]
+    async fn an_attempt_outlives_the_expiry_of_its_invite_but_not_the_next_invite() {
+        let (svc, nk, proof, _, b) = service_of_a().await;
+        let mut events = svc.subscribe();
+        let (tx, mut asked) = mpsc::unbounded_channel();
+        let handler = Arc::new(AskingHandler(tx));
+        let expire = || {
+            let mut st = svc.inner.state.lock().unwrap();
+            st.invite.as_mut().unwrap().expires = Instant::now();
+            drop(st);
+            svc.inner.housekeeping();
+            assert!(svc.inner.state.lock().unwrap().invite.is_none());
+        };
+        let expired = (false, "invite expired".to_string());
+
+        svc.start_invite("11111111".into(), handler.clone())
+            .unwrap();
+        let first = join(svc.port(), "11111111");
+        let (request, answer) = soon(asked.recv()).await.unwrap();
+        expire();
+        assert!(
+            answer
+                .send(Some(accepted(request, &nk, &proof, &b)))
+                .is_ok()
+        );
+        soon(first).await.unwrap().unwrap();
+        let seen = invite_events(&svc, &mut events).await;
+        assert_eq!(seen, [expired.clone(), (true, String::new())]);
+
+        svc.start_invite("22222222".into(), handler.clone())
+            .unwrap();
+        let second = join(svc.port(), "22222222");
+        let (_, unanswered) = soon(asked.recv()).await.unwrap();
+        expire();
+        svc.start_invite("33333333".into(), handler).unwrap();
+        assert!(soon(second).await.unwrap().is_err());
+        assert!(unanswered.is_closed(), "the question was withdrawn");
+        assert_eq!(invite_events(&svc, &mut events).await, [expired]);
+        assert!(svc.invite_active(), "the newer invite was closed");
+        svc.shutdown();
+    }
+
+    /// A wrong code tried against an invite that was replaced meanwhile does not use up one of
+    /// the new invite's attempts.
+    #[tokio::test]
+    async fn a_wrong_code_counts_only_against_its_own_invite() {
+        let (svc, ..) = service_of_a().await;
+        let mut events = svc.subscribe();
+        let handler = Arc::new(CountingHandler(Mutex::new(0)));
+        svc.start_invite("11111111".into(), handler.clone())
+            .unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", svc.port())).await.unwrap();
+        dial_preamble(&mut stream, protocol::PREAMBLE_PAIR)
+            .await
+            .unwrap();
+        let (_, msg_a) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(b"wrong"),
+            &Identity::new(b"lp-joiner"),
+            &Identity::new(b"lp-inviter"),
+        );
+        write_frame(&mut stream, &[OpVersion::V2.to_u8()])
+            .await
+            .unwrap();
+        write_frame(&mut stream, &msg_a).await.unwrap();
+        // The answer is computed from the first invite's code, so the attempt has read it.
+        let mut frame = Vec::new();
+        read_frame(&mut stream, &mut frame).await.unwrap();
+        svc.start_invite("22222222".into(), handler).unwrap();
+        // The attempt may be over already, and its connection closed.
+        let _ = write_frame(&mut stream, &[0; 32]).await;
+        assert!(soon(read_frame(&mut stream, &mut frame)).await.is_err());
+
+        assert_eq!(invite_events(&svc, &mut events).await, []);
+        let failures = svc
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .invite
+            .as_ref()
+            .unwrap()
+            .failures;
+        assert_eq!(failures, 0);
         svc.shutdown();
     }
 }

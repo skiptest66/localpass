@@ -229,15 +229,23 @@ fn ui_event(ev: EngineEvent) -> Option<UiEvent> {
     })
 }
 
+/// The profile named by `LOCALPASS_PROFILE`, if any; `None` is the real app.
+pub(crate) fn profile() -> Option<String> {
+    std::env::var("LOCALPASS_PROFILE")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
 fn data_dir(app: &AppHandle) -> PathBuf {
     #[cfg(target_os = "android")]
     if let Some((dir, _)) = android::boot() {
         return dir;
     }
     let base = app.path().app_data_dir().expect("app data dir");
-    match std::env::var("LOCALPASS_PROFILE") {
-        Ok(p) if !p.trim().is_empty() => base.join("profiles").join(p.trim()),
-        _ => base,
+    match profile() {
+        Some(p) => base.join("profiles").join(p),
+        None => base,
     }
 }
 
@@ -247,12 +255,8 @@ fn data_dir(app: &AppHandle) -> PathBuf {
 fn local_protector(dir: &std::path::Path) -> std::sync::Arc<dyn lp_engine::LocalProtect> {
     #[cfg(target_os = "linux")]
     {
-        let profile = std::env::var("LOCALPASS_PROFILE")
-            .ok()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
         std::sync::Arc::new(lp_engine::KeyedProtector::new(
-            lp_engine::SecretServiceKeys::new(profile.as_deref())
+            lp_engine::SecretServiceKeys::new(profile().as_deref())
                 .guarding([dir.join("device.key"), dir.join("broker-clients.bin")]),
         ))
     }
@@ -267,6 +271,133 @@ fn local_protector(dir: &std::path::Path) -> std::sync::Arc<dyn lp_engine::Local
 #[cfg(not(target_os = "android"))]
 fn platform() -> &'static str {
     std::env::consts::OS
+}
+
+/// An id of this OS boot for the unlock policy (issue #4, `lp_engine::unlock_policy`): quick
+/// unlock works only in a boot in which the master password was entered. `None` (unknown) and a
+/// spurious change only ask for the master password, the safe side; two boots must never share
+/// an id.
+pub(crate) fn boot_id() -> Option<String> {
+    // Preferably the kernel's boot id. Android's SELinux policy may refuse that file on some
+    // phones: then the boot time (now minus `CLOCK_BOOTTIME`, which counts suspended time) to
+    // the minute; two boots in the same clock minute would share it, a clock change only asks
+    // for the password.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if kernel.is_some() {
+            return kernel;
+        }
+        let mut up = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `up` is a valid, writable timespec for the duration of the call.
+        let ok = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut up) } == 0;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok();
+        let start = match (ok, now) {
+            (true, Some(now)) => now.as_secs().checked_sub(up.tv_sec as u64),
+            _ => None,
+        };
+        match start {
+            Some(start) => {
+                info!("boot id unreadable; using the boot time to the minute");
+                Some(format!("start-{}", start / 60))
+            }
+            None => {
+                warn!("no boot id or boot time: quick unlock needs a password unlock first");
+                None
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        windows_boot_id()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+    {
+        None
+    }
+}
+
+/// Windows has no documented boot id. The kernel counts boots in the `BootId` value under
+/// `Session Manager\Memory Management\PrefetchParameters` (Windows 8 and later); without it, the
+/// boot time (now minus `GetTickCount64`, which counts sleep and hibernation too) to the minute.
+/// With Fast Startup (on by default) "Shut down" hibernates the system, so the next start is not
+/// a new boot by either measure. The id therefore also holds the logon session (the process
+/// token's `AuthenticationId`): every sign-in gets a new one, also after a Fast Startup shutdown,
+/// while unlocking a locked screen keeps it. A plain sign-out and sign-in thus also asks for the
+/// master password. Without the logon session the id is `None` (the safe side).
+#[cfg(windows)]
+fn windows_boot_id() -> Option<String> {
+    let boot = windows_boot_count_or_time()?;
+    let Some(logon) = windows_logon_session() else {
+        warn!("logon session unreadable: quick unlock needs a password unlock first");
+        return None;
+    };
+    Some(format!("{boot}-{logon}"))
+}
+
+/// The process token's logon session id (`TokenStatistics.AuthenticationId`), as hex.
+#[cfg(windows)]
+fn windows_logon_session() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: plain Win32 calls. The token is opened for this process and closed on every path;
+    // `stats` is a writable TOKEN_STATISTICS of the size passed, and `len` a valid out pointer.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut stats: TOKEN_STATISTICS = std::mem::zeroed();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenStatistics,
+            (&mut stats as *mut TOKEN_STATISTICS).cast(),
+            std::mem::size_of::<TOKEN_STATISTICS>() as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let id = stats.AuthenticationId;
+        Some(format!("{:08x}{:08x}", id.HighPart as u32, id.LowPart))
+    }
+}
+
+/// The boot counter, or else the boot time to the minute (see [`windows_boot_id`]).
+#[cfg(windows)]
+fn windows_boot_count_or_time() -> Option<String> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    let counted = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
+            KEY_READ,
+        )
+        .and_then(|k| k.get_value::<u32, _>("BootId"));
+    if let Ok(n) = counted {
+        return Some(format!("count-{n}"));
+    }
+    #[allow(unused_unsafe)]
+    // SAFETY: no arguments, no pointers.
+    let up_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    Some(format!("start-{}", now.checked_sub(up_ms)? / 60_000))
 }
 
 pub(crate) fn show_main(app: &AppHandle) {
@@ -429,8 +560,21 @@ fn session_event(app: &AppHandle, event: autolock::SessionEvent) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let unlocked = state.engine.status() == VaultStatus::Unlocked;
     let minutes = state.settings().auto_lock_minutes;
+    // Sleep counts as an OS lock for "Require master password after OS lock": waking up may
+    // end on the sign-in screen, or skip it when the OS asks for no sign-in after sleep.
+    if matches!(
+        event,
+        autolock::SessionEvent::Locked | autolock::SessionEvent::Suspending
+    ) {
+        if let Err(e) = state.engine.note_os_lock() {
+            warn!(error = %e, "could not record the OS lock for the unlock policy");
+        }
+        // Whatever the policy says: nobody is there to answer a Windows Hello dialog.
+        commands::cancel_quick_unlock();
+    }
+    // Read after recording the lock: an unlock that finished meanwhile is locked as usual.
+    let unlocked = state.engine.status() == VaultStatus::Unlocked;
     if autolock::lock_for(event, unlocked, minutes, state.idle()) {
         info!(?event, "locking the vault");
         state.engine.lock();
@@ -446,10 +590,17 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
     let open = MenuItem::with_id(app, "open", "Open LocalPass", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "Lock", true, None::<&str>)?;
+    let lock_pw = MenuItem::with_id(
+        app,
+        "lock_require_password",
+        "Lock and require password",
+        true,
+        None::<&str>,
+    )?;
     let sync = MenuItem::with_id(app, "sync", "Sync now", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit LocalPass", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &lock, &sync, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &lock, &lock_pw, &sync, &sep, &quit])?;
     let icon = app.default_window_icon().cloned().expect("bundled icon");
     TrayIconBuilder::with_id("main")
         .icon(icon)
@@ -461,6 +612,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             match event.id.as_ref() {
                 "open" => show_main_for_user(app),
                 "lock" => state.engine.lock(),
+                "lock_require_password" => {
+                    if let Err(e) = state.engine.lock_require_password() {
+                        warn!(error = %e, "could not record the password requirement");
+                    }
+                    commands::cancel_quick_unlock();
+                }
                 "sync" => {
                     let engine = state.engine.clone();
                     tauri::async_runtime::spawn(async move {
@@ -488,6 +645,32 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Keeps this process's memory out of crash dumps (called in release builds only).
+/// Linux: no memory mapping goes into a core dump; child processes (WebKitGTK) inherit this. Not
+/// `PR_SET_DUMPABLE`: it makes `/proc/<pid>` root-owned, and the desktop portal behind "Scan QR
+/// on screen" must open `/proc/<pid>/root` of its caller.
+/// Windows: error reports leave out the heap.
+fn keep_memory_out_of_crash_dumps() {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = std::fs::write("/proc/self/coredump_filter", "0") {
+        warn!(error = %e, "crash dumps may contain this process's memory");
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ErrorReporting::{
+            WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags,
+        };
+        // SAFETY: a plain flag, no pointers.
+        let hr = unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
+        if hr < 0 {
+            warn!(
+                hresult = format!("{hr:#010x}"),
+                "crash dumps may contain this process's memory"
+            );
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     {
@@ -508,15 +691,15 @@ pub fn run() {
         let registry = registry.with(applog::layer());
         registry.init();
     }
+    if !cfg!(debug_assertions) {
+        keep_memory_out_of_crash_dumps();
+    }
 
-    let profile = std::env::var("LOCALPASS_PROFILE")
-        .ok()
-        .filter(|p| !p.trim().is_empty());
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
     {
         // Separate dev profiles may run side by side; the real app is single-instance.
-        if profile.is_none() {
+        if profile().is_none() {
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
                 show_main_for_user(app)
             }));
@@ -526,7 +709,6 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ));
     }
-    let _ = &profile;
     #[cfg(target_os = "android")]
     {
         builder = builder
@@ -567,7 +749,8 @@ pub fn run() {
             };
             #[cfg(not(target_os = "android"))]
             let engine = {
-                let config = lp_engine::EngineConfig::new(&dir, platform());
+                let mut config = lp_engine::EngineConfig::new(&dir, platform());
+                config.boot_id = boot_id();
                 let secrets: std::sync::Arc<dyn lp_engine::DeviceSecretStore> =
                     std::sync::Arc::new(lp_engine::FileSecretStore::with_protector(
                         dir.join("device.key"),
@@ -651,6 +834,12 @@ pub fn run() {
                 broker.host.window_focus_changed(*focused);
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
+                // Closing the window also cancels a browser's waiting unlock (hidden or quitting).
+                if window.label() == "main"
+                    && let Some(broker) = window.try_state::<broker::BrokerState>()
+                {
+                    broker.host.cancel_unlock();
+                }
                 let state = window.state::<AppState>();
                 if cfg!(desktop) && state.settings().close_to_tray {
                     api.prevent_close();
@@ -667,6 +856,9 @@ pub fn run() {
             commands::unlock,
             commands::unlock_quick,
             commands::lock,
+            commands::lock_require_password,
+            commands::unlock_policy,
+            commands::set_unlock_policy,
             commands::quick_unlock_enable,
             commands::quick_unlock_disable,
             commands::change_password,
@@ -698,6 +890,8 @@ pub fn run() {
             commands::devices,
             commands::rename_device,
             commands::revoke_device,
+            commands::hide_device,
+            commands::unhide_device,
             commands::invite_start,
             commands::invite_cancel,
             commands::invite_respond,
@@ -730,6 +924,7 @@ pub fn run() {
             commands::broker_pairing_status,
             commands::broker_retry,
             commands::broker_unlock_waiting,
+            commands::broker_unlock_cancel,
             #[cfg(all(desktop, not(windows)))]
             commands::broker_verify,
             commands::open_extension_folder,
@@ -755,10 +950,40 @@ pub fn run() {
                 }
             }
             // Every orderly quit (tray Quit, the last window closed without close-to-tray) ends
-            // here: what LocalPass copied does not outlive it (L-16).
+            // here: what LocalPass copied does not outlive it (L-16), nor does a Windows Hello
+            // dialog that nobody answered.
             RunEvent::Exit => {
                 clipboard::clear_ours_now();
+                commands::cancel_quick_unlock();
+                #[cfg(windows)]
+                hello::wait_for_closing_dialogs();
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn core_dumps_leave_out_all_memory() {
+        super::keep_memory_out_of_crash_dumps();
+        let filter = std::fs::read_to_string("/proc/self/coredump_filter").unwrap();
+        assert_eq!(u32::from_str_radix(filter.trim(), 16), Ok(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn error_reports_leave_out_the_heap() {
+        use windows_sys::Win32::System::ErrorReporting::{
+            WER_FAULT_REPORTING_FLAG_NOHEAP, WerGetFlags,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        super::keep_memory_out_of_crash_dumps();
+        let mut flags = 0;
+        // SAFETY: the current process's pseudo handle and a writable out value.
+        let hr = unsafe { WerGetFlags(GetCurrentProcess(), &mut flags) };
+        assert!(hr >= 0, "{hr:#010x}");
+        assert_ne!(flags & WER_FAULT_REPORTING_FLAG_NOHEAP, 0);
+    }
 }

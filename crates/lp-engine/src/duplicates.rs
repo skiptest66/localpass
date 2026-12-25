@@ -52,7 +52,8 @@ struct Candidate<'a> {
     item: &'a ItemState,
     /// Trimmed and lower case.
     username: String,
-    password: &'a str,
+    /// Tag of the password (see [`VaultState::tag`]), so no secret is opened or copied.
+    password: [u8; 16],
     sites: BTreeSet<String>,
 }
 
@@ -70,37 +71,42 @@ fn urls_of(item: &ItemState) -> &[String] {
         .unwrap_or(&[])
 }
 
-pub(crate) fn find(state: &VaultState, include_subdomains: bool) -> Vec<DuplicateGroup> {
-    let candidates: Vec<Candidate> = state
+pub(crate) fn find(state: &VaultState, include_subdomains: bool) -> Result<Vec<DuplicateGroup>> {
+    let empty = FieldValue::Text(String::new());
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for item in state
         .items
         .values()
         .filter(|i| !i.is_trashed() && i.text(fkeys::KIND).unwrap_or(kinds::LOGIN) == kinds::LOGIN)
-        .filter_map(|item| {
-            let password = item.text(fkeys::PASSWORD).filter(|p| !p.is_empty())?;
-            let sites: BTreeSet<String> = urls_of(item)
-                .iter()
-                .filter_map(|u| site_key(u, include_subdomains))
-                .collect();
-            if sites.is_empty() {
-                return None;
-            }
-            Some(Candidate {
-                item,
-                username: item
-                    .text(fkeys::USERNAME)
-                    .unwrap_or("")
-                    .trim()
-                    .to_lowercase(),
-                password,
-                sites,
-            })
-        })
-        .collect();
+    {
+        if !item.has(fkeys::PASSWORD) || state.value_is(item, fkeys::PASSWORD, &empty)? {
+            continue;
+        }
+        let Some(password) = state.tag(item, fkeys::PASSWORD)? else {
+            continue;
+        };
+        let sites: BTreeSet<String> = urls_of(item)
+            .iter()
+            .filter_map(|u| site_key(u, include_subdomains))
+            .collect();
+        if sites.is_empty() {
+            continue;
+        }
+        candidates.push(Candidate {
+            item,
+            username: item
+                .text(fkeys::USERNAME)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase(),
+            password,
+            sites,
+        });
+    }
 
-    // Two logins are joined when one (username, password, website) is on both. The keys borrow the
-    // passwords from the vault state, so no secret is copied.
+    // Two logins are joined when one (username, password tag, website) is on both.
     let mut parent: Vec<usize> = (0..candidates.len()).collect();
-    let mut seen: HashMap<(&str, &str, &str), usize> = HashMap::new();
+    let mut seen: HashMap<(&str, [u8; 16], &str), usize> = HashMap::new();
     for (i, c) in candidates.iter().enumerate() {
         for site in &c.sites {
             match seen.entry((c.username.as_str(), c.password, site.as_str())) {
@@ -157,18 +163,18 @@ pub(crate) fn find(state: &VaultState, include_subdomains: bool) -> Vec<Duplicat
             g.items.first().map(|i| i.summary.id.clone()),
         )
     });
-    groups
+    Ok(groups)
 }
 
 fn describe(state: &VaultState, item: &ItemState) -> DuplicateItem {
     DuplicateItem {
         summary: items::summary(item),
         urls: urls_of(item).to_vec(),
-        has_notes: item.text(fkeys::NOTES).is_some(),
+        has_notes: item.has(fkeys::NOTES),
         custom_fields: item
             .fields
             .keys()
-            .filter(|k| k.starts_with(fkeys::CUSTOM_PREFIX) && item.get(k).is_some())
+            .filter(|k| k.starts_with(fkeys::CUSTOM_PREFIX) && item.has(k))
             .count(),
         updated_by: items::device_label(state, &item.updated.author),
     }
@@ -178,6 +184,6 @@ impl Engine {
     /// Groups of live logins with the same username (without case) and password for the same website.
     /// `include_subdomains` counts `a.example.com` and `example.com` as one site. Contains no secrets.
     pub fn find_duplicate_logins(&self, include_subdomains: bool) -> Result<Vec<DuplicateGroup>> {
-        self.with_session(|s, _| Ok(find(&s.state, include_subdomains)))
+        self.with_session(|s, _| find(&s.state, include_subdomains))
     }
 }

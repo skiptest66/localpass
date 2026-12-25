@@ -41,7 +41,6 @@ dist-firefox-e2e/
 /packaging/arch/src/
 /packaging/arch/pkg/
 /packaging/arch/*.pkg.tar.*
-/packaging/arch/localpass-firefox.xpi
 
 # Isolated phase 9 verification artifacts
 /audit/target-phase9/

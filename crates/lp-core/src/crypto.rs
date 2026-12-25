@@ -1,9 +1,9 @@
 //! Cryptographic building blocks. Everything here is pure Rust so the same
-//! code compiles for Windows and Android.
+//! code compiles for Windows and Android; only [`ProtectedKey32`] calls the OS.
 
 use std::fmt;
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
@@ -23,7 +23,7 @@ pub const TAG_LEN: usize = 16;
 
 /// A 256-bit secret key, wiped from memory on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
-pub struct Key32([u8; KEY_LEN]);
+pub struct Key32(pub(crate) [u8; KEY_LEN]);
 
 impl Key32 {
     pub fn random() -> Result<Self> {
@@ -52,6 +52,80 @@ impl fmt::Debug for Key32 {
     }
 }
 
+/// A key at rest in RAM. On Windows it is stored only encrypted by the OS under a key of this
+/// process (`CryptProtectMemory`); elsewhere it is stored as it is. Wiped on drop.
+#[derive(ZeroizeOnDrop)]
+pub struct ProtectedKey32([u8; KEY_LEN]);
+
+#[cfg(windows)]
+const _: () = assert!(
+    (KEY_LEN as u32)
+        .is_multiple_of(windows_sys::Win32::Security::Cryptography::CRYPTPROTECTMEMORY_BLOCK_SIZE)
+);
+
+impl ProtectedKey32 {
+    pub fn new(key: &Key32) -> Result<Self> {
+        let mut out = Self([0; KEY_LEN]);
+        out.0.copy_from_slice(key.as_bytes());
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Security::Cryptography::{
+                CRYPTPROTECTMEMORY_SAME_PROCESS, CryptProtectMemory,
+            };
+            // SAFETY: the pointer and length describe `out.0`, which is exclusively ours; the
+            // length is a multiple of the block size (asserted above).
+            let ok = unsafe {
+                CryptProtectMemory(
+                    out.0.as_mut_ptr().cast(),
+                    KEY_LEN as u32,
+                    CRYPTPROTECTMEMORY_SAME_PROCESS,
+                )
+            };
+            if ok == 0 {
+                return Err(CoreError::Encrypt);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes the key into `out`, its final place: returning it would leave copies on the stack.
+    /// The stored bytes stay protected. On an error `out` holds no usable key.
+    pub fn open_into(&self, out: &mut Key32) -> Result<()> {
+        out.0.copy_from_slice(&self.0);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Security::Cryptography::{
+                CRYPTPROTECTMEMORY_SAME_PROCESS, CryptUnprotectMemory,
+            };
+            // SAFETY: as in `new`, for the exclusively borrowed `out.0`.
+            let ok = unsafe {
+                CryptUnprotectMemory(
+                    out.0.as_mut_ptr().cast(),
+                    KEY_LEN as u32,
+                    CRYPTPROTECTMEMORY_SAME_PROCESS,
+                )
+            };
+            if ok == 0 {
+                return Err(CoreError::Decrypt);
+            }
+        }
+        Ok(())
+    }
+
+    /// The key in a box of its own: only the pointer moves, so no copy is left on the stack.
+    pub fn open(&self) -> Result<Box<Key32>> {
+        let mut out = Box::new(Key32::from_bytes([0; KEY_LEN]));
+        self.open_into(&mut out)?;
+        Ok(out)
+    }
+}
+
+impl fmt::Debug for ProtectedKey32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProtectedKey32(<redacted>)")
+    }
+}
+
 pub fn fill_random(buf: &mut [u8]) -> Result<()> {
     getrandom::fill(buf).map_err(|_| CoreError::Rng)
 }
@@ -76,7 +150,7 @@ pub fn random_below(bound: u32) -> Result<u32> {
 
 /// XChaCha20-Poly1305 with a random nonce. Output layout: `nonce ‖ ciphertext ‖ tag`.
 pub fn seal(key: &Key32, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(&(*key.as_bytes()).into());
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
     let nonce_bytes: [u8; NONCE_LEN] = random_bytes()?;
     let nonce = XNonce::from(nonce_bytes);
     let ct = cipher
@@ -101,7 +175,7 @@ pub fn open(key: &Key32, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>
     }
     let (nonce_bytes, ct) = sealed.split_at(NONCE_LEN);
     let nonce_arr: [u8; NONCE_LEN] = nonce_bytes.try_into().expect("split at NONCE_LEN");
-    let cipher = XChaCha20Poly1305::new(&(*key.as_bytes()).into());
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
     cipher
         .decrypt(&XNonce::from(nonce_arr), Payload { msg: ct, aad })
         .map(Zeroizing::new)
@@ -188,16 +262,34 @@ impl KdfParams {
 /// Derives the key-encryption key from the master password (NFKC-normalized).
 pub fn derive_kek(password: &str, salt: &[u8], params: KdfParams) -> Result<Key32> {
     params.validate()?;
-    let normalized: Zeroizing<String> = Zeroizing::new(password.nfkc().collect());
-    let argon = Argon2::new(
-        Algorithm::Argon2id,
-        Version::V0x13,
-        Params::new(params.m_kib, params.t, params.p, Some(KEY_LEN))
-            .map_err(|e| CoreError::Kdf(e.to_string()))?,
-    );
+    // NFKC grows UTF-8 at most 11x (UAX #15); reserving that up front means the String never
+    // reallocates and leaves a partial copy of the password behind.
+    let max_len = password
+        .len()
+        .checked_mul(11)
+        .ok_or_else(|| CoreError::Kdf("password too long".into()))?;
+    let mut normalized = Zeroizing::new(String::new());
+    normalized
+        .try_reserve_exact(max_len)
+        .map_err(|e| CoreError::Kdf(e.to_string()))?;
+    normalized.extend(password.nfkc());
+    let params = Params::new(params.m_kib, params.t, params.p, Some(KEY_LEN))
+        .map_err(|e| CoreError::Kdf(e.to_string()))?;
+    // Argon2 does not wipe its own block memory, so we own it and wipe it on drop.
+    let mut blocks: Zeroizing<Vec<Block>> = Zeroizing::new(Vec::new());
+    blocks
+        .try_reserve_exact(params.block_count())
+        .map_err(|e| CoreError::Kdf(e.to_string()))?;
+    blocks.resize(params.block_count(), Block::new());
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = [0u8; KEY_LEN];
     argon
-        .hash_password_into(normalized.as_bytes(), salt, &mut out)
+        .hash_password_into_with_memory(
+            normalized.as_bytes(),
+            salt,
+            &mut out,
+            blocks.as_mut_slice(),
+        )
         .map_err(|e| CoreError::Kdf(e.to_string()))?;
     Ok(Key32(out))
 }
@@ -336,6 +428,23 @@ mod tests {
     }
 
     #[test]
+    fn protected_key_opens_to_the_same_key_every_time() {
+        let key = Key32::random().unwrap();
+        let protected = ProtectedKey32::new(&key).unwrap();
+        for _ in 0..2 {
+            let mut opened = Key32::from_bytes([0; KEY_LEN]);
+            protected.open_into(&mut opened).unwrap();
+            assert_eq!(opened, key);
+            assert_eq!(*protected.open().unwrap(), key);
+        }
+        // Each cipher block on its own: the whole would differ with one block left plain.
+        #[cfg(windows)]
+        for (stored, plain) in protected.0.chunks(16).zip(key.as_bytes().chunks(16)) {
+            assert_ne!(stored, plain);
+        }
+    }
+
+    #[test]
     fn seal_open_round_trip() {
         let key = Key32::random().unwrap();
         let sealed = seal(&key, b"aad", b"secret").unwrap();
@@ -364,6 +473,24 @@ mod tests {
         assert_eq!(a, b);
         let c = derive_kek("pass", b"saltsaltsaltsalt", p).unwrap();
         assert_ne!(a, c);
+    }
+
+    /// Existing vaults must keep unlocking: the KDF output is fixed by the format.
+    #[test]
+    fn kek_known_answer() {
+        let kek = derive_kek(
+            "pa\u{0301}ss",
+            b"saltsaltsaltsalt",
+            KdfParams::insecure_for_tests(),
+        )
+        .unwrap();
+        assert_eq!(
+            kek.as_bytes(),
+            &[
+                117, 40, 107, 114, 59, 233, 220, 253, 124, 166, 59, 117, 79, 95, 81, 194, 133, 70,
+                251, 42, 22, 67, 110, 114, 82, 171, 145, 43, 183, 161, 1, 11
+            ]
+        );
     }
 
     #[test]

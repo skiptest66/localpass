@@ -430,11 +430,60 @@ impl From<std::io::Error> for InviteFailure {
     }
 }
 
-/// Inviting side. `stream` has already delivered the `LPP2` preamble and had it answered.
+/// Inviting side. `stream` has already delivered the `LPP2` preamble and had it answered. When
+/// `invite_over` completes, the attempt ends at once, unless `approve` has already accepted.
 pub async fn run_inviter<S>(
+    stream: S,
+    p: &InviterParams<'_>,
+    invite_over: impl Future<Output = ()>,
+) -> std::result::Result<DeviceId, InviteFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    tokio::pin!(invite_over);
+    let (mut ch, request) = tokio::select! {
+        biased;
+        () = &mut invite_over => {
+            return Err(SyncError::Pairing("the invite was closed".into()).into());
+        }
+        received = receive_request(stream, p) => received?,
+    };
+    let joiner = request.keys.sign_pk;
+    let decision = tokio::select! {
+        biased;
+        () = &mut invite_over => Ok(Ok(None)),
+        // `async`, so that `approve` is not even called when the invite is over.
+        decision = timeout(APPROVAL_TIMEOUT, async { p.handler.approve(request).await }) => decision,
+    };
+    let accept = match decision {
+        Ok(Ok(Some(accept))) => accept,
+        Ok(Ok(None)) | Err(_) => {
+            let _ = ch
+                .send(&PairMsg::Reject {
+                    reason: "not approved".into(),
+                })
+                .await;
+            return Err(InviteFailure::Declined);
+        }
+        Ok(Err(e)) => {
+            let _ = ch.send(&PairMsg::Reject { reason: e.clone() }).await;
+            return Err(SyncError::Pairing(e).into());
+        }
+    };
+    // `approve` has recorded the device, so from here `invite_over` must not end the attempt: the
+    // device would stay listed without ever getting its keys.
+    ch.send(&PairMsg::Accept(Box::new(accept))).await?;
+    match ch.recv().await? {
+        PairMsg::Done => Ok(joiner),
+        _ => Err(SyncError::Protocol("expected done".into()).into()),
+    }
+}
+
+/// The inviter's steps before its user is asked: checks the code and the joiner's keys.
+async fn receive_request<S>(
     mut stream: S,
     p: &InviterParams<'_>,
-) -> std::result::Result<DeviceId, InviteFailure>
+) -> std::result::Result<(SecureChannel<S>, JoinRequest), InviteFailure>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -515,28 +564,7 @@ where
             .await;
         return Err(SyncError::Pairing("joiner sent invalid keys".into()).into());
     }
-    let joiner = request.keys.sign_pk;
-    let decision = timeout(APPROVAL_TIMEOUT, p.handler.approve(request)).await;
-    let accept = match decision {
-        Ok(Ok(Some(accept))) => accept,
-        Ok(Ok(None)) | Err(_) => {
-            let _ = ch
-                .send(&PairMsg::Reject {
-                    reason: "not approved".into(),
-                })
-                .await;
-            return Err(InviteFailure::Declined);
-        }
-        Ok(Err(e)) => {
-            let _ = ch.send(&PairMsg::Reject { reason: e.clone() }).await;
-            return Err(SyncError::Pairing(e).into());
-        }
-    };
-    ch.send(&PairMsg::Accept(Box::new(accept))).await?;
-    match ch.recv().await? {
-        PairMsg::Done => Ok(joiner),
-        _ => Err(SyncError::Protocol("expected done".into()).into()),
-    }
+    Ok((ch, request))
 }
 
 #[cfg(test)]
@@ -742,7 +770,7 @@ mod tests {
                 handler: inv2.as_ref(),
                 version: inv2.version,
             };
-            run_inviter(b, &p).await
+            run_inviter(b, &p, std::future::pending()).await
         });
         let sk = SigningKey::generate().unwrap();
         let noise = NoiseKeypair::generate().unwrap();
@@ -833,7 +861,7 @@ mod tests {
                 handler: inv2.as_ref(),
                 version: OpVersion::V2,
             };
-            run_inviter(b, &p).await
+            run_inviter(b, &p, std::future::pending()).await
         });
         let (state, msg_a) = Spake2::<Ed25519Group>::start_a(
             &spake_password(OpVersion::V2, "87654321"),

@@ -11,14 +11,21 @@ use lp_core::crypto::KdfParams;
 use lp_core::op::OpVersion;
 use lp_engine::items::{CardFields, CustomFieldData};
 use lp_engine::{
-    Engine, EngineConfig, EngineError, FileSecretStore, FormatState, ItemInput, ItemPatch,
-    ItemQuery, ItemSecret, VaultStatus,
+    Engine, EngineConfig, EngineError, EngineEvent, FileSecretStore, FormatState, GrantPurpose,
+    ItemInput, ItemPatch, ItemQuery, ItemSecret, VaultStatus,
 };
 use lp_sync::SyncError;
 use lp_sync::service::SyncConfig;
 
 fn engine(dir: &Path) -> Engine {
+    open_engine(dir, true)
+}
+
+/// An engine that asks for each join approval (`EngineEvent::PairingRequest`), like the app.
+fn open_engine(dir: &Path, auto_approve_joins: bool) -> Engine {
     let mut c = EngineConfig::new(dir, "test");
+    // Quick unlock needs a known boot id (`unlock_policy.rs`).
+    c.boot_id = Some("boot".into());
     c.sync = SyncConfig {
         port: 0,
         bind: std::net::Ipv4Addr::LOCALHOST,
@@ -28,7 +35,7 @@ fn engine(dir: &Path) -> Engine {
         addrbook_every: Duration::from_secs(3600),
     };
     c.kdf = KdfParams::insecure_for_tests();
-    c.auto_approve_joins = true;
+    c.auto_approve_joins = auto_approve_joins;
     Engine::open(c, Arc::new(FileSecretStore::new(dir.join("device.key")))).unwrap()
 }
 
@@ -68,11 +75,11 @@ fn find(e: &Engine, title: &str) -> String {
 fn update_password(e: &Engine, id: &str, password: &str) {
     let v = e.get_item(id).unwrap();
     e.save_item(&ItemInput {
-        id: Some(v.id),
-        title: v.title,
-        username: v.username,
+        id: Some(v.id.clone()),
+        title: v.title.clone(),
+        username: v.username.clone(),
         password: password.into(),
-        urls: v.urls,
+        urls: v.urls.clone(),
         ..Default::default()
     })
     .unwrap();
@@ -138,7 +145,7 @@ fn item_detail_reveals_one_value_and_patches_leave_other_registers_alone() {
     assert!(serial["passwordHistory"][0].get("value").is_none());
     let first = detail.password_history[0].op.clone();
 
-    let reveal = |secret| e.reveal_item_secret(&id, &secret);
+    let reveal = |secret| e.reveal_item_secret(&id, &secret).map(|v| v.to_string());
     assert_eq!(reveal(ItemSecret::Password).unwrap(), "password-after-edit");
     assert_eq!(
         reveal(ItemSecret::PasswordHistory { op: first.clone() }).unwrap(),
@@ -226,7 +233,11 @@ async fn phone_home_work_story() {
     assert_eq!(titles(&home), ["Bank", "Gmail"]);
 
     // --- Day 2, work: the home laptop is away; the phone pairs the work laptop.
-    home.stop_sync();
+    // Wait for running sessions: one that ends after the work laptop joined would tell home of it.
+    assert!(
+        home.stop_sync_and_wait_for_tests(Duration::from_secs(10))
+            .await
+    );
     let invite = phone.invite_start().unwrap();
     let work = engine(wd.path());
     work.join(
@@ -278,8 +289,14 @@ async fn phone_home_work_story() {
 
     // --- Concurrent edits on both laptops resolve the same way everywhere.
     let gmail = find(&home, "Gmail");
+    // Sync is off between the edits: a session would deliver the first before the second is made.
+    assert!(
+        home.stop_sync_and_wait_for_tests(Duration::from_secs(10))
+            .await
+    );
     update_password(&home, &gmail, "gmail-home");
     update_password(&work, &gmail, "gmail-work");
+    home.start_sync().await.unwrap();
     home.sync_with(addr(&work).parse().unwrap(), false)
         .await
         .unwrap();
@@ -304,7 +321,7 @@ async fn phone_home_work_story() {
         op: loser.op.clone(),
     };
     assert_eq!(
-        home.reveal_item_secret(&gmail, &other).unwrap(),
+        *home.reveal_item_secret(&gmail, &other).unwrap(),
         loser.value
     );
     // Picking the other value resolves the conflict on both after a sync.
@@ -479,8 +496,15 @@ async fn format_2_devices_pair_edit_and_converge() {
     }
 
     // Concurrent edits of the same field: both sides converge on one value and flag the other.
+    // Sync is off between the edits: a session would deliver the first before the second is made.
+    assert!(
+        phone
+            .stop_sync_and_wait_for_tests(Duration::from_secs(10))
+            .await
+    );
     update_password(&phone, &shared, "phone-concurrent");
     update_password(&laptop, &shared, "laptop-concurrent");
+    phone.start_sync().await.unwrap();
     sync(&phone, &laptop).await;
     sync(&laptop, &phone).await;
     let (pv, lv) = (
@@ -653,7 +677,13 @@ async fn import_export_and_backup_round_trip() {
     assert_eq!(a.totp_code(&jira.id).unwrap().code.len(), 6);
 
     // Encrypted backup restores into another vault.
-    let blob = a.export_backup("backup password").unwrap();
+    let blob = a
+        .export_backup(
+            a.confirm_password("first master pw", GrantPurpose::ExportBackup)
+                .unwrap(),
+            "backup password",
+        )
+        .unwrap();
     let b = engine(bd.path());
     b.create_vault("second master pw", "Phone").unwrap();
     assert!(
@@ -668,7 +698,12 @@ async fn import_export_and_backup_round_trip() {
     assert_eq!(b.folders().unwrap()[0].name, "Work");
 
     // Plain export is Bitwarden JSON.
-    let json = a.export_json().unwrap();
+    let json = a
+        .export_json(
+            a.confirm_password("first master pw", GrantPurpose::ExportJson)
+                .unwrap(),
+        )
+        .unwrap();
     assert!(json.contains("\"encrypted\": false") && json.contains("jira-pw"));
 }
 
@@ -746,4 +781,287 @@ async fn a_background_round_does_not_stop_sync_the_app_started_meanwhile() {
     // And stopping it stays possible.
     e.stop_sync();
     assert!(!e.sync_running());
+}
+
+#[test]
+fn sensitive_actions_need_a_fresh_master_password_check_for_that_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    e.create_vault("master pw 123", "Phone").unwrap();
+    e.save_item(&login("Gmail", "me", "gmail-1")).unwrap();
+    let expired = |r: Result<(), EngineError>| {
+        assert!(matches!(r, Err(EngineError::PasswordCheckExpired)), "{r:?}");
+    };
+
+    // A wrong password gives no grant.
+    assert!(matches!(
+        e.confirm_password("wrong password", GrantPurpose::ExportJson),
+        Err(EngineError::WrongPassword)
+    ));
+
+    // A grant only opens the action it was made for.
+    let grant = |p| e.confirm_password("master pw 123", p).unwrap();
+    expired(e.export_json(grant(GrantPurpose::ExportBackup)).map(|_| ()));
+    expired(
+        e.export_backup(grant(GrantPurpose::ExportJson), "backup password")
+            .map(|_| ()),
+    );
+    let quick = lp_core::crypto::Key32::random().unwrap();
+    expired(e.quick_unlock_enable(&quick, grant(GrantPurpose::ApproveJoin(1))));
+    assert!(!e.quick_unlock_enabled());
+
+    // A lock (and a new unlock) voids every grant taken before it.
+    let json = grant(GrantPurpose::ExportJson);
+    let backup = grant(GrantPurpose::ExportBackup);
+    let enable = grant(GrantPurpose::QuickUnlockEnable);
+    e.lock();
+    assert!(matches!(
+        e.confirm_password("master pw 123", GrantPurpose::ExportJson),
+        Err(EngineError::Locked)
+    ));
+    e.unlock("master pw 123").unwrap();
+    expired(e.export_json(json).map(|_| ()));
+    expired(e.export_backup(backup, "backup password").map(|_| ()));
+    expired(e.quick_unlock_enable(&quick, enable));
+    assert!(!e.quick_unlock_enabled());
+
+    // A fresh grant for the action works.
+    assert!(
+        e.export_json(grant(GrantPurpose::ExportJson))
+            .unwrap()
+            .contains("gmail-1")
+    );
+    assert!(
+        !e.export_backup(grant(GrantPurpose::ExportBackup), "backup password")
+            .unwrap()
+            .is_empty()
+    );
+    e.quick_unlock_enable(&quick, grant(GrantPurpose::QuickUnlockEnable))
+        .unwrap();
+    e.lock();
+    e.unlock_quick(&quick).unwrap();
+    assert_eq!(e.status(), VaultStatus::Unlocked);
+}
+
+/// Starts a join of a new device to `inviter` and returns the join task and the request id the
+/// inviter's user is asked about.
+async fn pending_join(
+    inviter: &Engine,
+    joiner_dir: &Path,
+) -> (tokio::task::JoinHandle<Result<(), EngineError>>, u64) {
+    let mut events = inviter.subscribe();
+    let invite = inviter.invite_start().unwrap();
+    let joiner = engine(joiner_dir);
+    let addrs = [addr(inviter)];
+    let task = tokio::spawn(async move {
+        joiner
+            .join(&invite.code, &addrs, "joiner master pw", "Laptop")
+            .await
+    });
+    let id = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(EngineEvent::PairingRequest(r)) = events.recv().await {
+                return r.request_id;
+            }
+        }
+    })
+    .await
+    .expect("a pairing request");
+    (task, id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approving_a_join_needs_a_grant_for_that_request_in_that_session() {
+    let (pd, jd, kd) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let phone = open_engine(pd.path(), false);
+    phone.create_vault("phone master pw", "Phone").unwrap();
+    phone.start_sync().await.unwrap();
+    let pw = "phone master pw";
+
+    // No grant, or one for another request: the request stays pending.
+    let (task, id) = pending_join(&phone, jd.path()).await;
+    let r = phone.invite_respond(id, true, None);
+    assert!(matches!(r, Err(EngineError::PasswordCheckExpired)), "{r:?}");
+    let other = phone
+        .confirm_password(pw, GrantPurpose::ApproveJoin(id + 1))
+        .unwrap();
+    let r = phone.invite_respond(id, true, Some(other));
+    assert!(matches!(r, Err(EngineError::PasswordCheckExpired)), "{r:?}");
+
+    // A lock while the request waits refuses it, also for a grant taken before.
+    let grant = phone
+        .confirm_password(pw, GrantPurpose::ApproveJoin(id))
+        .unwrap();
+    phone.lock();
+    assert!(task.await.unwrap().is_err(), "the joiner is refused");
+    phone.unlock(pw).unwrap();
+    assert!(phone.invite_respond(id, true, Some(grant)).is_err());
+    assert_eq!(phone.devices().unwrap().len(), 1, "no DeviceAdded");
+
+    // The right grant in the same session approves.
+    let (task, id) = pending_join(&phone, kd.path()).await;
+    let grant = phone
+        .confirm_password(pw, GrantPurpose::ApproveJoin(id))
+        .unwrap();
+    phone.invite_respond(id, true, Some(grant)).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(phone.devices().unwrap().len(), 2);
+}
+
+/// A join request whose invite was cancelled or replaced can no longer be approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_of_a_closed_invite_cannot_be_approved() {
+    let pd = tempfile::tempdir().unwrap();
+    let phone = open_engine(pd.path(), false);
+    phone.create_vault("phone master pw", "Phone").unwrap();
+    phone.start_sync().await.unwrap();
+    for replaced in [false, true] {
+        let jd = tempfile::tempdir().unwrap();
+        let (task, id) = pending_join(&phone, jd.path()).await;
+        let grant = phone
+            .confirm_password("phone master pw", GrantPurpose::ApproveJoin(id))
+            .unwrap();
+        if replaced {
+            phone.invite_start().unwrap();
+        } else {
+            phone.invite_cancel();
+        }
+        let r = phone.invite_respond(id, true, Some(grant));
+        assert!(matches!(r, Err(EngineError::NotFound(_))), "{r:?}");
+        let joined = tokio::time::timeout(Duration::from_secs(10), task).await;
+        assert!(joined.expect("in time").unwrap().is_err());
+        assert_eq!(phone.devices().unwrap().len(), 1, "no DeviceAdded");
+    }
+}
+
+/// Stopping sync withdraws a pending join request, so it does not hold up a recovery preview (which
+/// waits for running sessions) and cannot be approved afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_join_request_ends_when_a_recovery_preview_stops_sync() {
+    let (pd, jd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = open_engine(pd.path(), false);
+    let pw = "phone master pw";
+    phone.create_vault(pw, "Phone").unwrap();
+    phone.start_sync().await.unwrap();
+    let (task, id) = pending_join(&phone, jd.path()).await;
+    let grant = phone
+        .confirm_password(pw, GrantPurpose::ApproveJoin(id))
+        .unwrap();
+
+    let preview = phone.recovery_preview(pw).await.unwrap();
+    let r = phone.invite_respond(id, true, Some(grant));
+    assert!(matches!(r, Err(EngineError::NotFound(_))), "{r:?}");
+    let joined = tokio::time::timeout(Duration::from_secs(10), task).await;
+    assert!(joined.expect("in time").unwrap().is_err());
+    assert_eq!(phone.devices().unwrap().len(), 1, "no DeviceAdded");
+    phone.recovery_cancel(&preview.token).unwrap();
+}
+
+/// Issue #5: B leaves (deletes its local vault) and joins A again from scratch with the same
+/// name. A lists both identities, told apart as older/newer, and can hide the old one on this
+/// device only; the new identity stays active and keeps syncing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_joins_again_can_hide_its_old_entry() {
+    let (ad, bd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = engine(ad.path());
+    a.create_vault("a master pw", "A").unwrap();
+    a.start_sync().await.unwrap();
+    let join_b = |b: Engine| {
+        let (code, a_addr) = (a.invite_start().unwrap().code, addr(&a));
+        async move {
+            b.join(&code, std::slice::from_ref(&a_addr), "b master pw", "B")
+                .await
+                .unwrap();
+            b.sync_with(a_addr.parse().unwrap(), false).await.unwrap();
+            b
+        }
+    };
+    let b = join_b(engine(bd.path())).await;
+    let old_b = b.device_id().unwrap();
+
+    b.leave_vault().unwrap();
+    assert_eq!(b.status(), VaultStatus::NoVault);
+    // Distinct `added_ms` for the two joins.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let b = join_b(b).await;
+    let new_b = b.device_id().unwrap();
+    assert_ne!(old_b, new_b);
+
+    a.catch_up().unwrap();
+    let devices = a.devices().unwrap();
+    let entry = |list: &[lp_engine::DeviceInfo], id: &str| {
+        list.iter().find(|d| d.id == id).unwrap().clone()
+    };
+    let (old, new) = (entry(&devices, &old_b), entry(&devices, &new_b));
+    assert_eq!((old.name.as_str(), new.name.as_str()), ("B", "B"));
+    assert_ne!(old.fingerprint, new.fingerprint);
+    assert_eq!(old.same_name_note.as_deref(), Some("older"));
+    assert_eq!(new.same_name_note.as_deref(), Some("newer"));
+    assert!(!old.removable && !new.removable && !old.hidden && !new.hidden);
+    let me = a.device_id().unwrap();
+    assert_eq!(entry(&devices, &me).same_name_note, None);
+
+    a.hide_device(&old_b).unwrap();
+    let devices = a.devices().unwrap();
+    assert_eq!(devices.len(), 3, "hidden entries are still listed, flagged");
+    assert!(entry(&devices, &old_b).hidden);
+    let new = entry(&devices, &new_b);
+    assert!(!new.hidden && new.status == "active");
+    assert!(!entry(&devices, &me).hidden);
+    // Display only: nothing was synced to B.
+    assert!(b.devices().unwrap().iter().all(|d| !d.hidden));
+
+    // A and the new B still sync both ways.
+    b.save_item(&login("From B", "b", "pw-b")).unwrap();
+    b.sync_with(addr(&a).parse().unwrap(), false).await.unwrap();
+    assert!(titles(&a).contains(&"From B".to_string()));
+    a.save_item(&login("From A", "a", "pw-a")).unwrap();
+    a.sync_with(addr(&b).parse().unwrap(), false).await.unwrap();
+    assert!(titles(&b).contains(&"From A".to_string()));
+
+    assert!(matches!(a.hide_device(&me), Err(EngineError::Invalid(_))));
+    assert!(matches!(
+        a.hide_device(&"00".repeat(32)),
+        Err(EngineError::NotFound(_))
+    ));
+    a.unhide_device(&old_b).unwrap();
+    assert!(a.devices().unwrap().iter().all(|d| !d.hidden));
+}
+
+/// The hidden list is kept in this device's store: it survives reopening, also locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_devices_survive_reopening() {
+    let (ad, bd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = engine(ad.path());
+    a.create_vault("a master pw", "A").unwrap();
+    a.start_sync().await.unwrap();
+    let b = engine(bd.path());
+    b.join(
+        &a.invite_start().unwrap().code,
+        &[addr(&a)],
+        "b master pw",
+        "B",
+    )
+    .await
+    .unwrap();
+    let b_id = b.device_id().unwrap();
+    a.lock();
+    a.hide_device(&b_id).unwrap();
+    a.stop_sync();
+    drop(a);
+
+    let a = engine(ad.path());
+    let hidden = |e: &Engine| {
+        e.devices()
+            .unwrap()
+            .iter()
+            .any(|d| d.id == b_id && d.hidden)
+    };
+    assert!(hidden(&a), "locked after reopening");
+    a.unlock("a master pw").unwrap();
+    assert!(hidden(&a));
 }

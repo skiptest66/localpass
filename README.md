@@ -90,11 +90,11 @@ Android 17 and isn't worth the risk for this reflection-heavy stack.
 LocalPass has no updater and never connects to the internet to look for one (by design). Releases are
 published on the [GitHub release page](https://github.com/testapp00001/localpass/releases); Settings has a
 **Releases** link that opens it in your browser. Looking for a new version is up to you. A release is
-seven files: the Windows installer (`LocalPass_<version>_x64-setup.exe`), the Fedora RPM
+six files: the Windows installer (`LocalPass_<version>_x64-setup.exe`), the Fedora RPM
 (`localpass-<version>-1.x86_64.rpm`), the Arch package (`localpass-<version>-1-x86_64.pkg.tar.zst`), the Android APK
 (`localpass-<version>-universal-release.apk`, for 64-bit ARM phones and x86_64 emulators), the Chrome and
-Edge extension (`localpass-extension-<version>.zip`), the signed Firefox extension
-(`localpass-firefox-<version>.xpi`) and `SHA256SUMS.txt`. The app and the extension share one
+Edge extension (`localpass-extension-<version>.zip`) and `SHA256SUMS.txt` (from 0.4.1 on there is no Firefox
+extension, see "Firefox on Fedora Linux"). The app and the extension share one
 version number; update both together. Download the files (or copy them to each device by USB stick or shared
 folder) and check them first:
 
@@ -125,17 +125,13 @@ the tray icon only with the extension *AppIndicator and KStatusNotifierItem Supp
 `sudo dnf remove localpass` removes only the program files and those per-user files stay, so before removing
 it turn off Settings → Browser extension and start at login, and delete the data folder yourself if you want
 the vault gone from that computer. Look at the folder before deleting it: it is the only copy on that device.
-To update the Firefox extension, install the new `.xpi` the same way as the first one (see "Firefox on Fedora Linux");
-after an RPM update it is also at `/usr/lib/localpass/firefox/localpass-firefox.xpi` when the release has a signed add-on.
 To update the extension in Chrome or a Chromium browser, click **Reload** on LocalPass in `chrome://extensions`
 after the RPM update: it was loaded from `/usr/lib/localpass/extension`, which the update has just replaced.
 
 **Arch-based Linux (Arch, CachyOS, ...).** Install the release's package with
-`sudo pacman -U ./localpass-<version>-1-x86_64.pkg.tar.zst` (not signed; check its SHA-256 line first); it includes
-the signed Firefox add-on at `/usr/lib/localpass/firefox/localpass-firefox.xpi` when the release has one. Or build it
+`sudo pacman -U ./localpass-<version>-1-x86_64.pkg.tar.zst` (not signed; check its SHA-256 line first). Or build it
 from your checkout with `cd packaging/arch && makepkg -si`: it packages the committed state only (uncommitted changes
-are left out), needs bun on PATH, and includes the Firefox add-on when you put a `localpass-firefox.xpi` beside the
-PKGBUILD. To update, install a newer package the same way; the per-user files stay in the same
+are left out) and needs bun on PATH. To update, install a newer package the same way; the per-user files stay in the same
 places as on Fedora. `sudo pacman -R localpass` removes only the program files, so turn off Settings → Browser
 extension and start at login first, as on Fedora. KDE Plasma shows the tray icon without extras.
 
@@ -191,9 +187,7 @@ git push origin main v0.3.0      # the tag starts .github/workflows/release.yml
 ```
 
 The workflow checks the tag against the version files, builds the installer and the extension zip on Windows and
-the Fedora RPM, the Arch package and the signed APK on Linux, has Mozilla sign the Firefox add-on (repository secrets
-`AMO_JWT_ISSUER` and `AMO_JWT_SECRET`; without them the release has no `.xpi`; the RPM and Arch jobs wait for this
-step and put a signed `.xpi` into their packages as well), adds `SHA256SUMS.txt` and build attestations, and creates a **draft** release with the
+the Fedora RPM, the Arch package and the signed APK on Linux (no Firefox add-on since 0.4.1), adds `SHA256SUMS.txt` and build attestations, and creates a **draft** release with the
 changelog section as its notes. Open the draft on GitHub, check the files, then press **Publish**. The Android
 signing key is stored as the secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD` and
 `ANDROID_KEY_ALIAS` of the repository environment `release`; the build fails if the APK is signed with any key
@@ -223,7 +217,7 @@ cd app && bun run build
 end over real TCP. It also covers recovery, wrong pairing codes, sync while
 locked, conflicts, and import/backup.
 
-## Browser extension (Windows: Chrome and Edge; Fedora: Firefox, Chrome, Chromium, Brave, Edge, Vivaldi)
+## Browser extension (Windows: Chrome and Edge; Linux: Chrome, Chromium, Brave, Edge, Vivaldi; Firefox no longer maintained)
 
 The extension fills logins from your vault and offers to save new ones. It talks to the LocalPass
 app on the same computer through the browser's native-messaging mechanism; nothing goes over a network.
@@ -255,7 +249,8 @@ picker without filling. Clicking outside a save offer or a passkey request close
 that tab's LocalPass toolbar icon. Click the icon to see the pending request. Save offers can wait for up to
 10 minutes, including while a newer request uses the panel. A passkey request can wait for up to two minutes
 and ends if its page leaves or withdraws it. Use Esc, **Not now** or **Cancel** to dismiss a request. If Unlock moves the focus
-to the app, the panel opens again by itself when you are back in that tab. The panel shows the site the browser
+to the app, the panel opens again by itself when you are back in that tab. The app's unlock screen names the waiting
+browser and has **Cancel** (also Esc, or closing the window), which ends the browser's request and keeps the vault locked. The panel shows the site the browser
 reported, never the password. When a page caused the panel to open (the badge, a save offer, a passkey request), its
 rows and buttons do nothing for a moment after it appears or regains focus, so a key you were already pressing cannot
 choose for you; when you open it yourself (the toolbar icon or the shortcut), they act at once, except the first
@@ -302,6 +297,9 @@ and Edge; Firefox leaves those requests to its own flow). By default Windows Hel
 For Firefox on Fedora see the next subsection; for other apps and browsers on Windows see the section after it.
 
 ### Firefox on Fedora Linux
+
+> **Not maintained.** From 0.4.1 on, releases have no Firefox add-on, and the Firefox code is no longer
+> maintained or tested. v0.4.0's signed `.xpi` is the last one and may stop working with newer app versions.
 
 The same extension, built for Firefox, works with the Fedora app. (For Chrome and the Chromium browsers on
 Fedora see the browser extension section above.)
@@ -456,6 +454,34 @@ notification.
   0.3.0 and earlier still restore, but they only ever held the current values
   of the items outside the trash, so that history cannot be reconstructed from
   them.
+- Exporting (plain JSON or encrypted backup), approving a new device that joins
+  the vault, and turning on quick unlock (Windows Hello, fingerprint or face)
+  always ask for the master password again, even when you unlocked with Windows
+  Hello or biometrics. The check covers that one action; locking or replacing
+  the vault in between voids it. A backup still has its own, separate backup
+  password.
+- Quick unlock never fully replaces the master password. After every restart of
+  the device the first unlock needs the master password; on Windows a new
+  sign-in counts too (so a Fast Startup "Shut down" does as well). Settings →
+  Security can also require it after every OS lock or sleep (on a phone: whenever
+  the screen goes off). LocalPass cannot see a lock while it is not running, so
+  with this setting on every start of LocalPass also asks for the password once.
+  **Lock and require password** (next to Lock, and in the tray menu) locks and
+  makes the next unlock password-only. These rules also apply to unlocks asked
+  for by the browser extension and the Windows passkey provider, and they
+  survive quitting LocalPass. Turning either setting off asks for the master
+  password. They are kept in LocalPass's data folder: someone signed in to your
+  OS account who can edit that folder could clear them and use quick unlock
+  (they could also record your keystrokes). **Quick unlock only after a password
+  unlock in this app run** asks for the master password after every start of
+  LocalPass, which on Android happens often because the system stops apps in the
+  background.
+- In a current-format vault the Devices screen cannot remove a device. An old
+  entry (for example from a device that deleted its vault and joined again;
+  entries with the same name are marked "older" and "newer") can be hidden from
+  the list on this device only (**Hide from list**). Hiding does not take away
+  its access: that identity can still sync until you replace the vault
+  (Settings → Vault recovery), after which the devices you keep pair again.
 - LocalPass creates exports, backups and device-key files with permissions for
   the current user. Choose a destination on a filesystem that supports private
   permissions. Use its direct path if the selected path contains a symbolic link
@@ -468,6 +494,45 @@ notification.
   logins saved for another site, **Replace?**) stop web pages and programs that
   were never paired. They do not stop a program that already has your user's
   access. Keep your PC free of untrusted software and your Windows account locked.
+- **What is in memory while the vault is unlocked.** The measures below reduce
+  what a crash dump or a copy of the app's memory shows. They do not stop a
+  program that already runs as you.
+  - Passwords, 2FA secrets, card numbers and security codes, passkey private
+    keys, notes and custom fields stay encrypted in memory, with their earlier
+    and conflicting versions. LocalPass opens one when it is needed, for example
+    to show, copy or fill it. Unlocking, importing, exporting and recovery handle
+    many of them unencrypted for a short time. Search does not look in notes or
+    custom fields.
+  - Everything else is readable, for example titles, user names, website
+    addresses, folder names, a card's holder, brand, expiry date and last four
+    digits, and a passkey's website and account name.
+  - The keys for this are in the app's memory too. On Windows, they and the vault
+    key are also encrypted by Windows (CryptProtectMemory) except while in use,
+    but code running inside the LocalPass process can undo that. Linux and
+    Android have no such extra step yet: there the keys are in ordinary memory.
+    The device's signing key is in ordinary memory while the vault is unlocked,
+    on Windows too.
+  - Some copies are out of LocalPass's reach: the master password you type and
+    the values you see or type pass through the app's web view, copied values
+    through the system clipboard, and on Android some pass through Java text that
+    cannot be wiped. The system and libraries LocalPass uses can keep copies too.
+    On every lock the app's page reloads and lets go of its old memory. That does
+    not wipe it, and the web view decides when it is really freed.
+  - Sync also runs while the vault is locked, so the vault's network key and this
+    device's connection key (Noise) stay in ordinary memory then. They do not
+    decrypt your items. The vault key and the device's signing key are only kept
+    while the vault is unlocked.
+  - The pairing secrets of paired browsers and of the Windows passkey provider
+    stay in ordinary memory as long as the app runs, locked or not. LocalPass
+    uses them to recognize those programs when they connect.
+- **Crash dumps.** Release builds of the app keep most of its memory out of
+  automatic crash dumps on Windows and Linux. Windows error reports leave out the
+  heap, where vault data is kept, but can contain thread stacks and processor
+  registers, and so a value that was in use. On Linux a core dump can still be
+  written, without the app's memory but with the processor registers. Not covered:
+  Android, the web view's own processes on Windows (WebView2), the helper that
+  browsers start, the Windows passkey provider, the `lp` command-line tool, and
+  dumps that someone takes on purpose.
 - Office and guest networks often block device-to-device traffic or multicast.
   Use "Connect by address" or a phone hotspot. `lp doctor` shows what is blocked.
 - Windows Firewall asks to allow LocalPass the first time it listens. Allow it
@@ -527,8 +592,8 @@ notification.
   The extension binds a password fill to the browser document and website that requested it. The badge uses
   only whether LocalPass has logins for the site. Save offers use the same wording before the vault is checked,
   and stay queued when a passkey request interrupts the panel.
-- The Firefox add-on is signed by Mozilla but not published there, and Firefox does not update it: install each
-  new `.xpi` yourself.
+- The Firefox add-on (last signed for v0.4.0) is no longer maintained or released; Firefox never updated it
+  by itself.
 - On Fedora the "Confirm it is you" check is your master password, in a dialog in the app (five wrong tries
   end that request). It proves that someone knows the master password, not that you are at the screen.
 - **Windows: programs running as you.** LocalPass does not defend the Windows

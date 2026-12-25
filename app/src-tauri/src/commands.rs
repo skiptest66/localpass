@@ -1,14 +1,16 @@
 //! Commands invoked by the UI. Secrets are copied from Rust; list views never
 //! receive passwords. Argon2-heavy calls run on blocking threads.
 
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lp_core::passgen::PasswordOptions;
 use lp_engine::{
-    DeviceInfo, DuplicateGroup, Engine, FolderView, FormatState, ImportReport, InviteInfo,
-    ItemDetail, ItemInput, ItemPatch, ItemQuery, ItemSecret, ItemSummary, RecoveryPreview,
-    RecoveryReport, RecoveryStatus, SurvivorPreview, SurvivorReport, SyncStatus, TotpCode,
-    VaultStatus,
+    DeviceInfo, DuplicateGroup, Engine, FolderView, FormatState, GrantPurpose, ImportReport,
+    InviteInfo, ItemDetail, ItemInput, ItemPatch, ItemQuery, ItemSecret, ItemSummary,
+    PasswordReason, RecoveryPreview, RecoveryReport, RecoveryStatus, SurvivorPreview,
+    SurvivorReport, SyncStatus, TotpCode, UnlockPolicy, VaultStatus,
 };
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -39,6 +41,10 @@ pub struct QuickUnlockInfo {
     kind: &'static str,
     available: bool,
     enabled: bool,
+    /// Quick unlock may be used for the next unlock (`lp_engine::unlock_policy`).
+    allowed_now: bool,
+    /// Why the next unlock needs the master password; `None` when it does not.
+    password_reason: Option<PasswordReason>,
 }
 
 #[derive(Serialize)]
@@ -60,6 +66,7 @@ pub struct AppInfo {
 
 fn quick_unlock_info(app: &AppHandle, engine: &Engine) -> QuickUnlockInfo {
     let enabled = engine.quick_unlock_enabled();
+    let (allowed_now, password_reason) = engine.quick_unlock_state();
     #[cfg(windows)]
     {
         let _ = app;
@@ -67,6 +74,8 @@ fn quick_unlock_info(app: &AppHandle, engine: &Engine) -> QuickUnlockInfo {
             kind: "windowsHello",
             available: crate::hello::available(),
             enabled,
+            allowed_now,
+            password_reason,
         }
     }
     #[cfg(target_os = "android")]
@@ -79,6 +88,8 @@ fn quick_unlock_info(app: &AppHandle, engine: &Engine) -> QuickUnlockInfo {
             kind: "biometric",
             available,
             enabled,
+            allowed_now,
+            password_reason,
         }
     }
     #[cfg(not(any(windows, target_os = "android")))]
@@ -88,6 +99,8 @@ fn quick_unlock_info(app: &AppHandle, engine: &Engine) -> QuickUnlockInfo {
             kind: "none",
             available: false,
             enabled,
+            allowed_now,
+            password_reason,
         }
     }
 }
@@ -125,14 +138,17 @@ fn pretty_name(raw: &str) -> Option<String> {
     Some(first.to_uppercase().collect::<String>() + c.as_str())
 }
 
-/// Settings with `start_at_login` reflecting the real OS autostart state.
+/// Settings with `start_at_login` reflecting the real OS autostart state. Always off in a profile:
+/// all profiles share the entry's name, and the entry would start the real profile.
 fn effective_settings(app: &AppHandle, state: &AppState) -> Settings {
     #[allow(unused_mut)]
     let mut s = state.settings();
     #[cfg(desktop)]
     {
         use tauri_plugin_autostart::ManagerExt;
-        if let Ok(enabled) = app.autolaunch().is_enabled() {
+        if crate::profile().is_some() {
+            s.start_at_login = false;
+        } else if let Ok(enabled) = app.autolaunch().is_enabled() {
             s.start_at_login = enabled;
         }
     }
@@ -245,6 +261,7 @@ pub async fn unlock(state: State<'_, AppState>, password: String) -> CmdResult<(
     let engine = state.engine.clone();
     let password = Zeroizing::new(password);
     blocking(move || engine.unlock(&password).map_err(err)).await?;
+    cancel_quick_unlock();
     state.touch();
     // Sync may not have started yet if the device secret needed repair.
     if !state.engine.sync_running() {
@@ -253,9 +270,23 @@ pub async fn unlock(state: State<'_, AppState>, password: String) -> CmdResult<(
     Ok(())
 }
 
+/// The quick unlock that is waiting for Windows Hello, so that it can be cancelled.
+#[cfg(windows)]
+static QUICK_UNLOCK: Mutex<Option<Arc<crate::hello::CancelHandle>>> = Mutex::new(None);
+
+/// Cancels the quick unlock that is waiting for Windows Hello, if there is one, and has its
+/// dialog closed: it no longer applies. Does not wait for that. Does nothing off Windows.
+pub(crate) fn cancel_quick_unlock() {
+    #[cfg(windows)]
+    if let Some(check) = &*QUICK_UNLOCK.lock().expect("quick unlock") {
+        check.cancel();
+    }
+}
+
 /// Unlocks with Windows Hello. Also used when a browser or Windows asks for something while
 /// the vault is locked (`for_client`): the user is then in another program, so a focus window
 /// is brought up first to let the Hello dialog come to the front (see `focus.rs`).
+/// Only one runs at a time: a new one cancels the one before, which answers "cancelled".
 #[cfg(windows)]
 pub(crate) async fn quick_unlock(engine: &Engine, for_client: bool) -> CmdResult<()> {
     let engine = engine.clone();
@@ -266,11 +297,35 @@ pub(crate) async fn quick_unlock(engine: &Engine, for_client: bool) -> CmdResult
         } else {
             "unlock screen"
         };
-        let _focus = for_client
-            .then(|| crate::focus::Anchor::acquire(why))
-            .flatten();
-        let key = crate::hello::derive_key(&id, false, why)?;
-        engine.unlock_quick(&key).map_err(err)
+        // Registered before the policy is read: an OS lock from here on cancels this check.
+        let cancel = Arc::new(crate::hello::CancelHandle::default());
+        let older = QUICK_UNLOCK
+            .lock()
+            .expect("quick unlock")
+            .replace(cancel.clone());
+        if let Some(older) = older {
+            older.cancel();
+        }
+        let result = (|| {
+            // No Windows Hello prompt at all when only the master password may unlock now.
+            if engine.password_reason().is_some() {
+                tracing::info!(target: "lp_prompt", why, "no Windows Hello: password required");
+                return Err(err(lp_engine::EngineError::PasswordRequired));
+            }
+            // Windows may show the same window again: a late close must not hit the new dialog.
+            crate::hello::wait_for_closing_dialogs();
+            let _focus = for_client
+                .then(|| crate::focus::Anchor::acquire(why))
+                .flatten();
+            let key = crate::hello::derive_key(&id, false, &cancel, why)?;
+            engine.unlock_quick(&key).map_err(err)
+        })();
+        // Only its own entry: a newer quick unlock may have taken the slot.
+        QUICK_UNLOCK
+            .lock()
+            .expect("quick unlock")
+            .take_if(|check| Arc::ptr_eq(check, &cancel));
+        result
     })
     .await
 }
@@ -299,6 +354,10 @@ pub async fn unlock_quick(
     }
     let _ = auto;
     let engine = state.engine.clone();
+    // Before any Hello or biometric prompt: the master password is required now.
+    if engine.password_reason().is_some() {
+        return Err(err(lp_engine::EngineError::PasswordRequired));
+    }
     #[cfg(windows)]
     {
         let _ = &app;
@@ -340,16 +399,63 @@ pub fn lock(state: State<'_, AppState>) {
     state.engine.lock();
 }
 
+/// Locks and makes the next unlock password-only, also after a restart of the app.
 #[tauri::command]
-pub async fn quick_unlock_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+pub fn lock_require_password(state: State<'_, AppState>) -> CmdResult<()> {
+    let locked = state.engine.lock_require_password().map_err(err);
+    cancel_quick_unlock();
+    locked
+}
+
+#[tauri::command]
+pub fn unlock_policy(state: State<'_, AppState>) -> UnlockPolicy {
+    state.engine.unlock_policy()
+}
+
+/// Turning a setting off needs the master password (`password`); turning one on does not.
+#[tauri::command]
+pub async fn set_unlock_policy(
+    state: State<'_, AppState>,
+    require_after_os_lock: bool,
+    memory_only: bool,
+    password: Option<String>,
+) -> CmdResult<()> {
     let engine = state.engine.clone();
+    let password = password.map(Zeroizing::new);
+    blocking(move || {
+        let grant = password
+            .map(|p| engine.confirm_password(&p, GrantPurpose::WeakenUnlockPolicy))
+            .transpose()
+            .map_err(err)?;
+        let policy = UnlockPolicy {
+            require_after_os_lock,
+            memory_only,
+        };
+        engine.set_unlock_policy(policy, grant).map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn quick_unlock_enable(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    password: String,
+) -> CmdResult<()> {
+    let engine = state.engine.clone();
+    let password = Zeroizing::new(password);
+    // The master password is checked before any quick-unlock key is made (issue #6).
     #[cfg(windows)]
     {
         let _ = &app;
         let id = engine.device_id().ok_or("no vault")?;
         blocking(move || {
-            let key = crate::hello::derive_key(&id, true, "turn on quick unlock")?;
-            engine.quick_unlock_enable(&key).map_err(err)
+            let grant = engine
+                .confirm_password(&password, GrantPurpose::QuickUnlockEnable)
+                .map_err(err)?;
+            let cancel = crate::hello::CancelHandle::default();
+            let key = crate::hello::derive_key(&id, true, &cancel, "turn on quick unlock")?;
+            engine.quick_unlock_enable(&key, grant).map_err(err)
         })
         .await
     }
@@ -358,6 +464,9 @@ pub async fn quick_unlock_enable(app: AppHandle, state: State<'_, AppState>) -> 
         use tauri::Manager;
         let path = biometric_blob_path(&state);
         blocking(move || {
+            let grant = engine
+                .confirm_password(&password, GrantPurpose::QuickUnlockEnable)
+                .map_err(err)?;
             let key = lp_core::crypto::Key32::random().map_err(err)?;
             let b64 = Zeroizing::new(data_encoding::BASE64.encode(key.as_bytes()));
             let blob = app
@@ -367,14 +476,19 @@ pub async fn quick_unlock_enable(app: AppHandle, state: State<'_, AppState>) -> 
             let parent = path.parent().expect("biometric blob has a parent");
             let dir = std::fs::canonicalize(parent).map_err(err)?;
             let name = path.file_name().expect("biometric blob has a filename");
-            lp_files::write(&dir.join(name), blob.as_bytes()).map_err(err)?;
-            engine.quick_unlock_enable(&key).map_err(err)
+            let blob_path = dir.join(name);
+            lp_files::write(&blob_path, blob.as_bytes()).map_err(err)?;
+            engine.quick_unlock_enable(&key, grant).map_err(|e| {
+                // Nothing may stay enrolled when the vault did not take the key.
+                let _ = std::fs::remove_file(&blob_path);
+                err(e)
+            })
         })
         .await
     }
     #[cfg(not(any(windows, target_os = "android")))]
     {
-        let _ = (app, engine);
+        let _ = (app, engine, password);
         Err("quick unlock is not available on this device".into())
     }
 }
@@ -431,7 +545,7 @@ pub fn reveal_item_secret(
     state: State<'_, AppState>,
     id: String,
     secret: ItemSecret,
-) -> CmdResult<String> {
+) -> CmdResult<Zeroizing<String>> {
     state.touch();
     state.engine.reveal_item_secret(&id, &secret).map_err(err)
 }
@@ -608,7 +722,7 @@ pub async fn totp_qr_from_screen(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Generated {
-    password: String,
+    password: Zeroizing<String>,
     entropy_bits: f64,
 }
 
@@ -616,7 +730,7 @@ pub struct Generated {
 pub fn generate_password(options: PasswordOptions) -> CmdResult<Generated> {
     let password = Engine::generate_password(&options).map_err(err)?;
     Ok(Generated {
-        password: password.to_string(),
+        password,
         entropy_bits: options.entropy_bits(),
     })
 }
@@ -656,6 +770,16 @@ pub fn revoke_device(state: State<'_, AppState>, id: String) -> CmdResult<()> {
 }
 
 #[tauri::command]
+pub fn hide_device(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.engine.hide_device(&id).map_err(err)
+}
+
+#[tauri::command]
+pub fn unhide_device(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.engine.unhide_device(&id).map_err(err)
+}
+
+#[tauri::command]
 pub fn invite_start(state: State<'_, AppState>) -> CmdResult<InviteInfo> {
     state.touch();
     state.engine.invite_start().map_err(err)
@@ -667,11 +791,30 @@ pub fn invite_cancel(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn invite_respond(state: State<'_, AppState>, request_id: u64, approve: bool) -> CmdResult<()> {
-    state
-        .engine
-        .invite_respond(request_id, approve)
-        .map_err(err)
+pub async fn invite_respond(
+    state: State<'_, AppState>,
+    request_id: u64,
+    approve: bool,
+    password: Option<String>,
+) -> CmdResult<()> {
+    let engine = state.engine.clone();
+    let password = password.map(Zeroizing::new);
+    blocking(move || {
+        // Approving needs the master password for this request (issue #6); denying does not.
+        let grant = match (approve, password) {
+            (true, Some(pw)) => Some(
+                engine
+                    .confirm_password(&pw, GrantPurpose::ApproveJoin(request_id))
+                    .map_err(err)?,
+            ),
+            (true, None) => return Err("enter your master password to approve".into()),
+            (false, _) => None,
+        };
+        engine
+            .invite_respond(request_id, approve, grant)
+            .map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -824,9 +967,19 @@ pub async fn export_backup(
     state: State<'_, AppState>,
     selections: State<'_, FileSelections>,
     selection: String,
+    vault_password: String,
     password: String,
 ) -> CmdResult<()> {
     let generation = file_selections::unlocked_session(&state.engine, window.label())?;
+    // The master password first (issue #6): a wrong one leaves the picked file for a retry.
+    let engine = state.engine.clone();
+    let vault_password = Zeroizing::new(vault_password);
+    let grant = blocking(move || {
+        engine
+            .confirm_password(&vault_password, GrantPurpose::ExportBackup)
+            .map_err(err)
+    })
+    .await?;
     let path = selections.take(
         window.label(),
         generation,
@@ -838,7 +991,7 @@ pub async fn export_backup(
     state.touch();
     blocking(move || {
         file_selections::check_session(&engine, generation)?;
-        let bytes = engine.export_backup(&password).map_err(err)?;
+        let bytes = engine.export_backup(grant, &password).map_err(err)?;
         file_selections::check_session(&engine, generation)?;
         file_selections::write(&app, path, &bytes)
     })
@@ -852,8 +1005,18 @@ pub async fn export_json(
     state: State<'_, AppState>,
     selections: State<'_, FileSelections>,
     selection: String,
+    vault_password: String,
 ) -> CmdResult<usize> {
     let generation = file_selections::unlocked_session(&state.engine, window.label())?;
+    // The master password first (issue #6): a wrong one leaves the picked file for a retry.
+    let engine = state.engine.clone();
+    let vault_password = Zeroizing::new(vault_password);
+    let grant = blocking(move || {
+        engine
+            .confirm_password(&vault_password, GrantPurpose::ExportJson)
+            .map_err(err)
+    })
+    .await?;
     let path = selections.take(
         window.label(),
         generation,
@@ -864,7 +1027,7 @@ pub async fn export_json(
     state.touch();
     blocking(move || {
         file_selections::check_session(&engine, generation)?;
-        let json = Zeroizing::new(engine.export_json().map_err(err)?);
+        let json = Zeroizing::new(engine.export_json(grant).map_err(err)?);
         let left_out = engine.passkeys_left_out_of_plain_export().map_err(err)?;
         file_selections::check_session(&engine, generation)?;
         file_selections::write(&app, path, json.as_bytes())?;
@@ -884,8 +1047,9 @@ pub fn save_settings(
     state: State<'_, AppState>,
     settings: Settings,
 ) -> CmdResult<()> {
+    // A profile never touches the real app's entry (see `effective_settings`).
     #[cfg(desktop)]
-    {
+    if crate::profile().is_none() {
         use tauri_plugin_autostart::ManagerExt;
         let autolaunch = app.autolaunch();
         let enabled = autolaunch.is_enabled().unwrap_or(false);
@@ -1270,6 +1434,16 @@ pub fn broker_unlock_waiting(app: AppHandle) -> crate::broker::WaitingView {
             name: None,
             what: None,
         })
+}
+
+/// The user cancelled a browser's waiting unlock (Cancel or Esc on the unlock screen): it ends
+/// without unlocking and the vault stays locked. Does nothing when no browser is waiting.
+#[tauri::command]
+pub fn broker_unlock_cancel(app: AppHandle) {
+    use tauri::Manager;
+    if let Some(broker) = app.try_state::<crate::broker::BrokerState>() {
+        broker.host.cancel_unlock();
+    }
 }
 
 /// "Try again" for a browser connection that could not start (L-11). False when it is not

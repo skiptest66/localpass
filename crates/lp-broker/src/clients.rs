@@ -7,7 +7,20 @@ use std::io;
 use std::sync::Mutex;
 
 use lp_core::passkey::b64u;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
+
+// `b64u`'s own serde functions go through a `String` that is not wiped.
+fn serialize_secret<S: Serializer>(secret: &[u8], s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&Zeroizing::new(b64u::encode(secret)))
+}
+
+fn deserialize_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+    let text = Zeroizing::<String>::deserialize(d)?;
+    b64u::decode(&text)
+        .map(Zeroizing::new)
+        .map_err(serde::de::Error::custom)
+}
 
 /// What a client may do. Extensions can do everything; an OS passkey provider only passkeys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,8 +37,11 @@ pub struct ClientRecord {
     pub id: String,
     pub name: String,
     pub kind: ClientKind,
-    #[serde(with = "b64u")]
-    pub secret: Vec<u8>,
+    #[serde(
+        serialize_with = "serialize_secret",
+        deserialize_with = "deserialize_secret"
+    )]
+    pub secret: Zeroizing<Vec<u8>>,
     pub created_ms: u64,
     pub last_used_ms: u64,
 }
@@ -87,5 +103,18 @@ impl ClientStore for MemoryClientStore {
         if let Some(c) = self.clients.lock().expect("clients").get_mut(id) {
             c.last_used_ms = now_ms;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_record_format_is_unchanged() {
+        let json = r#"{"id":"c1","name":"Chrome","kind":"extension","secret":"AQIDBA","createdMs":5,"lastUsedMs":6}"#;
+        let record: ClientRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(*record.secret, vec![1, 2, 3, 4]);
+        assert_eq!(serde_json::to_string(&record).unwrap(), json);
     }
 }

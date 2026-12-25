@@ -7,6 +7,7 @@ use lp_core::materialize::{FieldEntry, ItemState, VaultState};
 use lp_core::model::{CustomField, FieldSet, FieldValue, keys, kinds};
 use lp_core::totp::TotpSpec;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{EngineError, Result};
 
@@ -245,6 +246,35 @@ pub struct ItemView {
     pub conflicts: Vec<ConflictView>,
 }
 
+impl ItemView {
+    fn wipe(&mut self) {
+        self.password.zeroize();
+        self.notes.zeroize();
+        self.totp.zeroize();
+        if let Some(card) = &mut self.card {
+            card.number.zeroize();
+            card.cvv.zeroize();
+        }
+        for c in &mut self.custom {
+            c.label.zeroize();
+            c.value.zeroize();
+        }
+        for h in &mut self.password_history {
+            h.value.zeroize();
+        }
+        for c in &mut self.conflicts {
+            c.current.value.zeroize();
+            c.alternatives.iter_mut().for_each(|a| a.value.zeroize());
+        }
+    }
+}
+
+impl Drop for ItemView {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryEntry {
@@ -448,7 +478,11 @@ impl<T> FieldPatch<T> {
     }
 }
 
-pub(crate) fn patch_fields(item: &ItemState, patch: &ItemPatch) -> Result<Vec<FieldSet>> {
+pub(crate) fn patch_fields(
+    state: &VaultState,
+    item: &ItemState,
+    patch: &ItemPatch,
+) -> Result<Vec<FieldSet>> {
     let mut desired = BTreeMap::new();
     if matches!(patch.title, FieldPatch::Clear) {
         return Err(EngineError::Invalid("title is required".into()));
@@ -500,7 +534,8 @@ pub(crate) fn patch_fields(item: &ItemState, patch: &ItemPatch) -> Result<Vec<Fi
                 let (key, mut field) = match id {
                     Some(id) => {
                         let key = format!("{}{id}", keys::CUSTOM_PREFIX);
-                        let Some(FieldValue::Custom(field)) = item.get(&key) else {
+                        let current = state.reveal(item, &key)?;
+                        let Some(FieldValue::Custom(field)) = current.as_deref() else {
                             return Err(EngineError::NotFound("custom field".into()));
                         };
                         (key, field.clone())
@@ -514,10 +549,15 @@ pub(crate) fn patch_fields(item: &ItemState, patch: &ItemPatch) -> Result<Vec<Fi
                         },
                     ),
                 };
+                // The old strings are opened plaintext: wipe what gets replaced.
+                if !matches!(label, FieldPatch::Unchanged) {
+                    field.label.zeroize();
+                }
                 if let FieldPatch::Set(label) = label {
                     field.label = label.trim().to_owned();
-                } else if matches!(label, FieldPatch::Clear) {
-                    field.label.clear();
+                }
+                if !matches!(value, FieldPatch::Unchanged) {
+                    field.value.zeroize();
                 }
                 value.apply(&mut field.value, String::new());
                 hidden.apply(&mut field.hidden, false);
@@ -533,16 +573,19 @@ pub(crate) fn patch_fields(item: &ItemState, patch: &ItemPatch) -> Result<Vec<Fi
             return Err(EngineError::Invalid("duplicate custom field change".into()));
         }
     }
-    Ok(diff_fields(item, desired))
+    diff_fields(state, item, desired)
 }
 
 /// Field sets that turn `current` into `desired` (custom fields missing from
 /// `desired` are cleared). Each set records the value it replaces as its base.
-pub(crate) fn diff(current: &ItemState, desired: BTreeMap<String, FieldValue>) -> Vec<FieldSet> {
+pub(crate) fn diff(
+    state: &VaultState,
+    current: &ItemState,
+    desired: BTreeMap<String, FieldValue>,
+) -> Result<Vec<FieldSet>> {
     let mut sets = Vec::new();
     for (key, entries) in &current.fields {
-        let is_live = entries.last().is_some_and(|e| !e.value.is_null());
-        if key.starts_with(keys::CUSTOM_PREFIX) && is_live && !desired.contains_key(key) {
+        if key.starts_with(keys::CUSTOM_PREFIX) && current.has(key) && !desired.contains_key(key) {
             sets.push(FieldSet {
                 key: key.clone(),
                 value: FieldValue::Null,
@@ -550,49 +593,42 @@ pub(crate) fn diff(current: &ItemState, desired: BTreeMap<String, FieldValue>) -
             });
         }
     }
-    sets.extend(diff_fields(current, desired));
-    sets
+    sets.extend(diff_fields(state, current, desired)?);
+    Ok(sets)
 }
 
-fn diff_fields(current: &ItemState, desired: BTreeMap<String, FieldValue>) -> Vec<FieldSet> {
+fn diff_fields(
+    state: &VaultState,
+    current: &ItemState,
+    desired: BTreeMap<String, FieldValue>,
+) -> Result<Vec<FieldSet>> {
     let mut sets = Vec::new();
-    for (key, value) in desired {
-        let winner = current.winner(&key);
-        let unchanged = match winner {
-            Some(w) => w.value == value,
-            None => value.is_null(),
+    for (key, mut value) in desired {
+        let unchanged = if value.is_null() {
+            !current.has(&key)
+        } else {
+            state.value_is(current, &key, &value)?
         };
-        if !unchanged {
-            sets.push(FieldSet {
-                key,
-                value,
-                base: winner.map(|w| w.stamp.op_ref()),
-            });
+        if unchanged {
+            value.wipe();
+            continue;
         }
+        sets.push(FieldSet {
+            base: current.winner(&key).map(|w| w.stamp.op_ref()),
+            key,
+            value,
+        });
     }
-    sets
+    Ok(sets)
 }
 
 pub(crate) fn summary(item: &ItemState) -> ItemSummary {
     let kind = item.text(keys::KIND).unwrap_or(kinds::LOGIN).to_string();
     let subtitle = if kind == kinds::CARD {
         let brand = item.text(keys::CARD_BRAND).unwrap_or("Card");
-        let last4: String = item
-            .text(keys::CARD_NUMBER)
-            .map(|n| {
-                n.chars()
-                    .rev()
-                    .take(4)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect()
-            })
-            .unwrap_or_default();
-        if last4.is_empty() {
-            brand.to_string()
-        } else {
-            format!("{brand} •••• {last4}")
+        match item.card_last4() {
+            Some(last4) => format!("{brand} •••• {last4}"),
+            None => brand.to_string(),
         }
     } else {
         item.text(keys::USERNAME).unwrap_or("").to_string()
@@ -608,8 +644,8 @@ pub(crate) fn summary(item: &ItemState) -> ItemSummary {
             .and_then(|l| l.first().cloned()),
         favorite: item.flag(keys::FAVORITE),
         folder: item.text(keys::FOLDER).map(str::to_string),
-        has_password: item.text(keys::PASSWORD).is_some(),
-        has_totp: item.text(keys::TOTP).is_some(),
+        has_password: item.has(keys::PASSWORD),
+        has_totp: item.has(keys::TOTP),
         trashed: item.is_trashed(),
         updated_ms: item.updated.wall_ms(),
         conflicted: !item.conflicted_fields().is_empty(),
@@ -638,20 +674,43 @@ fn passkey_view(item: &ItemState, kind: &str) -> Option<PasskeyView> {
     })
 }
 
-fn custom_fields(item: &ItemState) -> impl Iterator<Item = (&str, &CustomField)> {
-    item.fields.keys().filter_map(|key| {
-        let id = key.strip_prefix(keys::CUSTOM_PREFIX)?;
-        match item.get(key)? {
-            FieldValue::Custom(field) => Some((id, field)),
-            _ => None,
+/// Maps each live custom field, opened one at a time.
+fn custom_fields<T>(
+    state: &VaultState,
+    item: &ItemState,
+    mut f: impl FnMut(&str, &CustomField) -> T,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    for key in item.fields.keys() {
+        let Some(id) = key.strip_prefix(keys::CUSTOM_PREFIX) else {
+            continue;
+        };
+        if let Some(value) = state.reveal(item, key)?
+            && let FieldValue::Custom(field) = &*value
+        {
+            out.push(f(id, field));
         }
-    })
+    }
+    Ok(out)
 }
 
-fn password_history(item: &ItemState) -> impl Iterator<Item = (&FieldEntry, &str)> {
-    item.history(keys::PASSWORD)
-        .filter_map(|entry| entry.value.as_text().map(|value| (entry, value)))
-        .take(20)
+/// Maps the latest 20 previous passwords, opened one at a time.
+fn password_history<T>(
+    state: &VaultState,
+    item: &ItemState,
+    mut f: impl FnMut(&FieldEntry, &str) -> T,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    for entry in item.history(keys::PASSWORD) {
+        if out.len() == 20 {
+            break;
+        }
+        let value = state.open_entry(item, keys::PASSWORD, entry)?;
+        if let Some(text) = value.as_text() {
+            out.push(f(entry, text));
+        }
+    }
+    Ok(out)
 }
 
 fn can_show_conflict(field: &str) -> bool {
@@ -670,7 +729,7 @@ fn urls(item: &ItemState) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn detail(state: &VaultState, item: &ItemState) -> ItemDetail {
+pub(crate) fn detail(state: &VaultState, item: &ItemState) -> Result<ItemDetail> {
     let s = |key| item.text(key).unwrap_or("").to_string();
     let kind = item.text(keys::KIND).unwrap_or(kinds::LOGIN).to_string();
     let version = |entry: &FieldEntry| ValueVersion {
@@ -683,11 +742,11 @@ pub(crate) fn detail(state: &VaultState, item: &ItemState) -> ItemDetail {
         brand: s(keys::CARD_BRAND),
         exp_month: s(keys::CARD_EXP_MONTH),
         exp_year: s(keys::CARD_EXP_YEAR),
-        has_number: item.text(keys::CARD_NUMBER).is_some(),
-        has_cvv: item.text(keys::CARD_CVV).is_some(),
+        has_number: item.has(keys::CARD_NUMBER),
+        has_cvv: item.has(keys::CARD_CVV),
     });
     let passkey = passkey_view(item, &kind);
-    ItemDetail {
+    Ok(ItemDetail {
         id: item.id.to_string(),
         kind,
         title: s(keys::TITLE),
@@ -696,26 +755,22 @@ pub(crate) fn detail(state: &VaultState, item: &ItemState) -> ItemDetail {
         folder: item.text(keys::FOLDER).map(str::to_string),
         favorite: item.flag(keys::FAVORITE),
         trashed: item.is_trashed(),
-        has_password: item.text(keys::PASSWORD).is_some(),
-        has_notes: item.text(keys::NOTES).is_some(),
-        has_totp: item.text(keys::TOTP).is_some(),
+        has_password: item.has(keys::PASSWORD),
+        has_notes: item.has(keys::NOTES),
+        has_totp: item.has(keys::TOTP),
         card,
         passkey,
-        custom: custom_fields(item)
-            .map(|(id, field)| CustomFieldDetail {
-                id: id.to_string(),
-                label: field.label.clone(),
-                hidden: field.hidden,
-                has_value: !field.value.is_empty(),
-                value: (!field.hidden).then(|| field.value.clone()),
-            })
-            .collect(),
+        custom: custom_fields(state, item, |id, field| CustomFieldDetail {
+            id: id.to_string(),
+            label: field.label.clone(),
+            hidden: field.hidden,
+            has_value: !field.value.is_empty(),
+            value: (!field.hidden).then(|| field.value.clone()),
+        })?,
         created_ms: item.created.wall_ms(),
         updated_ms: item.updated.wall_ms(),
         updated_by: device_label(state, &item.updated.author),
-        password_history: password_history(item)
-            .map(|(entry, _)| version(entry))
-            .collect(),
+        password_history: password_history(state, item, |entry, _| version(entry))?,
         conflicts: item
             .conflicted_fields()
             .into_iter()
@@ -728,10 +783,14 @@ pub(crate) fn detail(state: &VaultState, item: &ItemState) -> ItemDetail {
                 })
             })
             .collect(),
-    }
+    })
 }
 
-pub(crate) fn reveal(item: &ItemState, secret: &ItemSecret) -> Result<String> {
+pub(crate) fn reveal(
+    state: &VaultState,
+    item: &ItemState,
+    secret: &ItemSecret,
+) -> Result<Zeroizing<String>> {
     let field = match secret {
         ItemSecret::Password => keys::PASSWORD,
         ItemSecret::Notes => keys::NOTES,
@@ -740,94 +799,109 @@ pub(crate) fn reveal(item: &ItemState, secret: &ItemSecret) -> Result<String> {
         ItemSecret::CardCvv => keys::CARD_CVV,
         ItemSecret::Custom { id } => {
             let key = format!("{}{id}", keys::CUSTOM_PREFIX);
-            return match item.get(&key) {
-                Some(FieldValue::Custom(field)) => Ok(field.value.clone()),
+            return match state.reveal(item, &key)?.as_deref() {
+                Some(FieldValue::Custom(field)) => Ok(Zeroizing::new(field.value.clone())),
                 _ => Err(EngineError::NotFound("custom field".into())),
             };
         }
         ItemSecret::PasswordHistory { op } => {
             let op = decode_op_ref(op)?;
-            return password_history(item)
-                .find(|(entry, _)| entry.stamp.op_ref() == op)
-                .map(|(_, value)| value.to_string())
-                .ok_or_else(|| EngineError::NotFound("history value".into()));
+            return password_history(state, item, |entry, value| {
+                (entry.stamp.op_ref() == op).then(|| Zeroizing::new(value.to_string()))
+            })?
+            .into_iter()
+            .flatten()
+            .next()
+            .ok_or_else(|| EngineError::NotFound("history value".into()));
         }
         ItemSecret::Conflict { field, op } => {
             let op = decode_op_ref(op)?;
             if can_show_conflict(field) {
                 let alternatives = item.conflicts(field);
                 if !alternatives.is_empty() {
-                    return alternatives
+                    let entry = alternatives
                         .into_iter()
                         .chain(item.winner(field))
                         .find(|entry| entry.stamp.op_ref() == op)
-                        .map(|entry| value_text(&entry.value))
-                        .ok_or_else(|| EngineError::NotFound("conflict value".into()));
+                        .ok_or_else(|| EngineError::NotFound("conflict value".into()))?;
+                    let value = state.open_entry(item, field, entry)?;
+                    return Ok(Zeroizing::new(value_text(&value)));
                 }
             }
             return Err(EngineError::NotFound("conflict value".into()));
         }
     };
-    item.text(field)
-        .map(str::to_string)
+    state
+        .reveal(item, field)?
+        .and_then(|value| value.as_text().map(|t| Zeroizing::new(t.to_string())))
         .ok_or_else(|| EngineError::NotFound("field".into()))
 }
 
-pub(crate) fn view(state: &VaultState, item: &ItemState) -> ItemView {
+pub(crate) fn view(state: &VaultState, item: &ItemState) -> Result<ItemView> {
     let s = |k: &str| item.text(k).unwrap_or("").to_string();
+    let open = |k: &str| -> Result<String> {
+        Ok(state
+            .reveal(item, k)?
+            .and_then(|v| v.as_text().map(str::to_string))
+            .unwrap_or_default())
+    };
     let kind = item.text(keys::KIND).unwrap_or(kinds::LOGIN).to_string();
-    let card = card_present(item, &kind).then(|| CardFields {
-        holder: s(keys::CARD_HOLDER),
-        brand: s(keys::CARD_BRAND),
-        number: s(keys::CARD_NUMBER),
-        exp_month: s(keys::CARD_EXP_MONTH),
-        exp_year: s(keys::CARD_EXP_YEAR),
-        cvv: s(keys::CARD_CVV),
-    });
-    let passkey = passkey_view(item, &kind);
-    let custom = custom_fields(item)
-        .map(|(id, c)| CustomFieldData {
-            id: Some(id.to_string()),
-            label: c.label.clone(),
-            value: c.value.clone(),
-            hidden: c.hidden,
-        })
-        .collect();
-    let password_history = password_history(item)
-        .map(|(e, value)| HistoryEntry {
-            value: value.to_string(),
-            set_ms: e.stamp.wall_ms(),
-            device: device_label(state, &e.stamp.author),
-        })
-        .collect();
-    let conflicts = item
-        .conflicted_fields()
-        .into_iter()
-        .filter(|field| can_show_conflict(field))
-        .filter_map(|field| {
-            let winner = item.winner(field)?;
-            let to_value = |e: &lp_core::materialize::FieldEntry| ConflictValue {
-                op: encode_op_ref(&e.stamp.op_ref()),
-                value: value_text(&e.value),
-                set_ms: e.stamp.wall_ms(),
-                device: device_label(state, &e.stamp.author),
-            };
-            Some(ConflictView {
-                field: field.to_string(),
-                current: to_value(winner),
-                alternatives: item.conflicts(field).into_iter().map(to_value).collect(),
+    let card = card_present(item, &kind)
+        .then(|| -> Result<CardFields> {
+            Ok(CardFields {
+                holder: s(keys::CARD_HOLDER),
+                brand: s(keys::CARD_BRAND),
+                number: open(keys::CARD_NUMBER)?,
+                exp_month: s(keys::CARD_EXP_MONTH),
+                exp_year: s(keys::CARD_EXP_YEAR),
+                cvv: open(keys::CARD_CVV)?,
             })
         })
-        .collect();
-    ItemView {
+        .transpose()?;
+    let passkey = passkey_view(item, &kind);
+    let custom = custom_fields(state, item, |id, c| CustomFieldData {
+        id: Some(id.to_string()),
+        label: c.label.clone(),
+        value: c.value.clone(),
+        hidden: c.hidden,
+    })?;
+    let password_history = password_history(state, item, |e, value| HistoryEntry {
+        value: value.to_string(),
+        set_ms: e.stamp.wall_ms(),
+        device: device_label(state, &e.stamp.author),
+    })?;
+    let mut conflicts = Vec::new();
+    for field in item.conflicted_fields() {
+        let Some(winner) = item.winner(field).filter(|_| can_show_conflict(field)) else {
+            continue;
+        };
+        let to_value = |e: &FieldEntry| -> Result<ConflictValue> {
+            Ok(ConflictValue {
+                op: encode_op_ref(&e.stamp.op_ref()),
+                value: value_text(&*state.open_entry(item, field, e)?),
+                set_ms: e.stamp.wall_ms(),
+                device: device_label(state, &e.stamp.author),
+            })
+        };
+        conflicts.push(ConflictView {
+            field: field.to_string(),
+            current: to_value(winner)?,
+            alternatives: item
+                .conflicts(field)
+                .into_iter()
+                .map(to_value)
+                .collect::<Result<_>>()?,
+        });
+    }
+    Ok(ItemView {
         id: item.id.to_string(),
         kind,
         title: s(keys::TITLE),
         username: s(keys::USERNAME),
-        password: s(keys::PASSWORD),
+        password: open(keys::PASSWORD)?,
         urls: urls(item),
-        notes: s(keys::NOTES),
-        totp: s(keys::TOTP),
+        notes: open(keys::NOTES)?,
+        totp: open(keys::TOTP)?,
         folder: item.text(keys::FOLDER).map(str::to_string),
         favorite: item.flag(keys::FAVORITE),
         trashed: item.is_trashed(),
@@ -839,7 +913,7 @@ pub(crate) fn view(state: &VaultState, item: &ItemState) -> ItemView {
         updated_by: device_label(state, &item.updated.author),
         password_history,
         conflicts,
-    }
+    })
 }
 
 pub(crate) fn matches(item: &ItemState, q: &ItemQuery) -> bool {
@@ -866,13 +940,71 @@ pub(crate) fn matches(item: &ItemState, q: &ItemQuery) -> bool {
                 item.text(k)
                     .is_some_and(|v| v.to_lowercase().contains(&needle))
             };
+            // Notes are sealed and left out of search (owner decision).
             hit(keys::TITLE)
                 || hit(keys::USERNAME)
-                || hit(keys::NOTES)
                 || item
                     .get(keys::URLS)
                     .and_then(FieldValue::as_list)
                     .is_some_and(|l| l.iter().any(|u| u.to_lowercase().contains(&needle)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wiping_an_item_view_clears_every_secret() {
+        let secret = || "canary".to_string();
+        let version = || ConflictValue {
+            op: "op".into(),
+            value: secret(),
+            set_ms: 1,
+            device: "Phone".into(),
+        };
+        let mut v = ItemView {
+            id: "id".into(),
+            kind: kinds::CARD.into(),
+            title: "Title".into(),
+            username: "alice".into(),
+            password: secret(),
+            urls: vec!["https://example.com".into()],
+            notes: secret(),
+            totp: secret(),
+            folder: None,
+            favorite: false,
+            trashed: false,
+            card: Some(CardFields {
+                number: secret(),
+                cvv: secret(),
+                ..Default::default()
+            }),
+            passkey: None,
+            custom: vec![CustomFieldData {
+                id: None,
+                label: secret(),
+                value: secret(),
+                hidden: true,
+            }],
+            created_ms: 1,
+            updated_ms: 1,
+            updated_by: "Phone".into(),
+            password_history: vec![HistoryEntry {
+                value: secret(),
+                set_ms: 1,
+                device: "Phone".into(),
+            }],
+            conflicts: vec![ConflictView {
+                field: keys::PASSWORD.into(),
+                current: version(),
+                alternatives: vec![version(), version()],
+            }],
+        };
+        assert_eq!(format!("{v:?}").matches("canary").count(), 11);
+        v.wipe();
+        assert!(!format!("{v:?}").contains("canary"), "{v:?}");
+        assert_eq!((v.title.as_str(), v.username.as_str()), ("Title", "alice"));
     }
 }

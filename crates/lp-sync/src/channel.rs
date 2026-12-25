@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use snow::{Builder, TransportState};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
+use zeroize::Zeroizing;
 
 use crate::framing::{MAX_FRAME, read_frame, write_frame};
 use crate::{Result, SyncError};
@@ -30,7 +31,7 @@ pub struct SecureChannel<S> {
     remote_static: NoisePublicKey,
     handshake_hash: Vec<u8>,
     frame: Vec<u8>,
-    plain: Vec<u8>,
+    plain: Zeroizing<Vec<u8>>,
     idle: Duration,
 }
 
@@ -73,7 +74,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SecureChannel<S> {
 
         let mut frame = Vec::new();
         let mut out = vec![0u8; MAX_FRAME];
-        let mut plain = vec![0u8; MAX_FRAME];
+        let mut plain = Zeroizing::new(vec![0u8; MAX_FRAME]);
         while !hs.is_handshake_finished() {
             if hs.is_my_turn() {
                 let n = hs.write_message(&[], &mut out)?;
@@ -110,7 +111,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SecureChannel<S> {
     }
 
     pub async fn send<T: Serialize>(&mut self, msg: &T) -> Result<()> {
-        let bytes = cbor::to_vec(msg)?;
+        let bytes = cbor::to_secret_vec(msg)?;
         if bytes.len() > MAX_PLAINTEXT {
             return Err(SyncError::Protocol(format!(
                 "message of {} bytes is too large",

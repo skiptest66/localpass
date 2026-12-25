@@ -6,8 +6,8 @@
 //   (the app embeds app/dist: run `cd app && bun run build` first when app/src changed)
 //   cd extension && bun run e2e/app-recovery.ts
 //
-// A: replace this vault in the app (preview, acknowledgement, result, item kept, lock/unlock, archive
-//    with a typed-fingerprint delete).
+// A: replace this vault in the app (preview, acknowledgement, result, item kept, lock/unlock with one page
+//    reload per lock, archive with a typed-fingerprint delete).
 // B: the app is a survivor and `lp` is the device that replaces the vault: join through onboarding,
 //    change something in the app while `lp` is offline, `lp recover --yes`, "Join a replacement
 //    vault..." in the app with the review, and `lp` seeing the imported change and the app's device
@@ -15,8 +15,8 @@
 //
 // Every app runs with its own profile (LOCALPASS_PROFILE) and WebView2 folder, every `lp` with a
 // temporary --data-dir; LP_APP_EXE / LP_CLI_EXE name other builds. The script never touches your
-// LocalPass profile, installed app, browser keys or autostart (the onboarding switch "Sync in the
-// background" is turned off, and the Run key is compared before and after). Everything it creates is
+// LocalPass profile, installed app, browser keys or autostart (an app with a profile
+// leaves autostart alone, and the Run key is compared before and after). Everything it creates is
 // removed at the end, also after a failure.
 
 import { join } from "node:path";
@@ -80,7 +80,7 @@ class Cli {
 // ---- helpers over the UI ----
 
 async function onboardingSwitchOff(ui: AppUi) {
-  await ui.clickLabeled("Sync in the background"); // default on: it would write the Run key of the owner's account
+  await ui.clickLabeled("Sync in the background"); // default on; an app without the profile rule would write the owner's Run key
   const on = await ui.eval<string>(`document.querySelector('[role=switch]').getAttribute('aria-checked')`);
   if (on !== "false") throw new Error("could not turn the autostart switch off");
 }
@@ -102,6 +102,27 @@ async function waitForVault(ui: AppUi) {
 type Summary = { id: string; title: string };
 const items = (ui: AppUi) => ui.invoke<Summary[]>("list_items", { query: {} });
 
+/** Locks, and checks that the page reloads exactly once and only the new page shows the unlock screen. */
+async function checkLockReloads(ui: AppUi, how: string, lock: () => Promise<unknown>) {
+  const origin = () => ui.eval<number>("performance.timeOrigin");
+  const before = await origin();
+  await ui.eval(`(() => {
+    window.e2eOldPage = true;
+    // The unlock screen in the old page would offer Windows Hello a second time.
+    new MutationObserver(() => document.body.innerText.includes("Unlock LocalPass") && sessionStorage.setItem("e2eOldUnlock", "1"))
+      .observe(document.body, { childList: true, subtree: true });
+  })()`);
+  await lock();
+  // Asked all the time, so a second reload right after the first is seen too.
+  const pages = new Set<number>();
+  for (const end = Date.now() + 2500; Date.now() < end; await sleep(10)) pages.add(await origin());
+  pages.delete(before);
+  check(`A: ${how} reloads the page exactly once`, pages.size === 1 && (await ui.eval("window.e2eOldPage === undefined")), `${pages.size} new page(s)`);
+  check(`A: ${how}: the old page never showed the unlock screen`, (await ui.eval("sessionStorage.getItem('e2eOldUnlock')")) === null);
+  await ui.waitForText("Unlock LocalPass");
+  check(`A: ${how}: the unlock screen is there and the window stays hidden`, !(await ui.invoke<boolean>("plugin:window|is_visible", { label: "main" })));
+}
+
 // ---- scenario A ----
 
 async function scenarioA() {
@@ -122,6 +143,15 @@ async function scenarioA() {
     await ui.clickButton("Create vault");
     await waitForVault(ui);
     check("A: onboarding created the vault", true);
+
+    // This profile must never touch the owner's autostart entry: all profiles share its name.
+    const runKeyNow = runKey();
+    for (const startAtLogin of [true, false]) {
+      const settings = await ui.invoke<{ startAtLogin: boolean }>("get_settings");
+      await ui.invoke("save_settings", { settings: { ...settings, startAtLogin } });
+      const shown = (await ui.invoke<{ startAtLogin: boolean }>("get_settings")).startAtLogin;
+      check(`A: saving "start at login" ${startAtLogin} in a profile leaves the Run key alone and stays off`, runKey() === runKeyNow && !shown);
+    }
 
     await ui.invoke("save_item", { input: { title: "Recovery login", username: "alice", password: "alice-secret", urls: ["https://example.com"] } });
     await ui.waitForText("Recovery login");
@@ -151,12 +181,15 @@ async function scenarioA() {
     // The item is still there; lock and unlock with the same password.
     const after = await items(ui);
     check("A: the item is still in the vault", after.some((i) => i.title === "Recovery login"), JSON.stringify(after.map((i) => i.title)));
-    await ui.invoke("lock");
-    await ui.waitForText("Unlock LocalPass");
+    await checkLockReloads(ui, "the lock command", () => ui.lock());
     await ui.setField("Master password", PASSWORD);
     await ui.clickButton("Unlock");
     await waitForVault(ui);
     check("A: lock and unlock with the same password works", (await items(ui)).some((i) => i.title === "Recovery login"));
+    await checkLockReloads(ui, "the Lock button", () => ui.eval(`document.querySelector('button[aria-label="Lock"]').click()`));
+    await ui.setField("Master password", PASSWORD);
+    await ui.clickButton("Unlock");
+    await waitForVault(ui);
 
     // Status: one archive; the delete needs the typed fingerprint.
     await openSettings(ui);

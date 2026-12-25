@@ -152,20 +152,31 @@ export class AppUi {
     } catch {}
   }
 
-  async eval<T>(expression: string): Promise<T> {
+  /** `retries`: how often to run it again when the page reloaded under it (a lock reloads the page). */
+  async eval<T>(expression: string, retries = 20): Promise<T> {
     const my = ++this.id;
     const reply = await new Promise<any>((resolve) => {
       this.pending.set(my, resolve);
       this.ws.send(JSON.stringify({ id: my, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
     });
     this.pending.delete(my);
+    if (reply.error) {
+      if (retries === 0) throw new Error(reply.error.message);
+      await sleep(50);
+      return this.eval<T>(expression, retries - 1);
+    }
     if (reply.result?.exceptionDetails) throw new Error(JSON.stringify(reply.result.exceptionDetails.exception?.description ?? reply.result.exceptionDetails));
     return reply.result.result.value as T;
   }
 
   /** A Tauri command, as the app's own screens call it. */
   invoke<T = unknown>(command: string, args: object = {}): Promise<T> {
-    return this.eval<T>(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
+    return this.eval<T>(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`, 0);
+  }
+
+  /** Locks the vault. Not awaited in the page: the reload that follows may take the answer with it. */
+  lock(): Promise<void> {
+    return this.eval("void window.__TAURI_INTERNALS__.invoke('lock')", 0);
   }
 
   text(): Promise<string> {

@@ -60,6 +60,27 @@ pub(crate) async fn sync(from: &Engine, to: &Engine) {
         .unwrap();
 }
 
+/// Concurrent edits of one password, both based on the value the two devices share now. The
+/// phone's sync is off meanwhile: a background session between the edits would deliver the first
+/// one, the second would then be based on it, and there would be no conflict.
+async fn edit_password_on_both(
+    phone: &Engine,
+    laptop: &Engine,
+    id: &str,
+    phone_pw: &str,
+    laptop_pw: &str,
+) {
+    assert!(
+        phone
+            .shut_down_service_and_wait(Duration::from_secs(10))
+            .await,
+        "sync sessions still running"
+    );
+    phone.update_login_password(id, phone_pw).unwrap();
+    laptop.update_login_password(id, laptop_pw).unwrap();
+    phone.start_sync().await.unwrap();
+}
+
 pub(crate) fn login(title: &str, password: &str) -> ItemInput {
     ItemInput {
         title: title.into(),
@@ -134,14 +155,15 @@ pub(crate) fn conflicts(e: &Engine) -> Vec<(String, String, String, Vec<String>)
         for item in s.state.items.values() {
             for field in item.conflicted_fields() {
                 let text = |v: &FieldValue| format!("{v:?}");
+                let current = s.state.reveal(item, field)?;
                 out.push((
                     item.id.to_string(),
                     field.to_string(),
-                    text(item.get(field).unwrap_or(&FieldValue::Null)),
+                    text(current.as_deref().unwrap_or(&FieldValue::Null)),
                     item.conflicts(field)
                         .into_iter()
-                        .map(|c| text(&c.value))
-                        .collect(),
+                        .map(|c| Ok(text(&*s.state.open_entry(item, field, c)?)))
+                        .collect::<Result<_, lp_core::CoreError>>()?,
                 ));
             }
         }
@@ -225,12 +247,14 @@ pub(crate) async fn rich_pair(pd: &Path, ld: &Path) -> (Engine, Engine, String, 
     // Concurrent edits of the same password on both devices: same base.
     sync(&phone, &laptop).await;
     laptop.catch_up().unwrap();
-    phone
-        .update_login_password(&shared, "phone-concurrent")
-        .unwrap();
-    laptop
-        .update_login_password(&shared, "laptop-concurrent")
-        .unwrap();
+    edit_password_on_both(
+        &phone,
+        &laptop,
+        &shared,
+        "phone-concurrent",
+        "laptop-concurrent",
+    )
+    .await;
     sync(&laptop, &phone).await;
     sync(&phone, &laptop).await;
     phone.catch_up().unwrap();
@@ -278,7 +302,14 @@ async fn a_v2_backup_restores_everything_losslessly() {
     let bytes = source.encode().unwrap();
     assert_eq!(VaultSnapshot::decode(&bytes).unwrap(), source);
 
-    let backup = phone.export_backup(BACKUP_PW).unwrap();
+    let backup = phone
+        .export_backup(
+            phone
+                .confirm_password(PW, GrantPurpose::ExportBackup)
+                .unwrap(),
+            BACKUP_PW,
+        )
+        .unwrap();
     assert_eq!(backup[8], backup::VERSION_SNAPSHOT);
     let restored = fresh(fd.path());
     let report = restored
@@ -342,7 +373,14 @@ async fn source_devices_are_provenance_and_never_members() {
     let restored = fresh(fd.path());
     restored
         .import_file(
-            &phone.export_backup(BACKUP_PW).unwrap(),
+            &phone
+                .export_backup(
+                    phone
+                        .confirm_password(PW, GrantPurpose::ExportBackup)
+                        .unwrap(),
+                    BACKUP_PW,
+                )
+                .unwrap(),
             Some(BACKUP_PW),
             None,
             false,
@@ -447,7 +485,14 @@ fn a_legacy_vault_snapshot_keeps_a_future_dated_selected_value() {
     assert_eq!(source.review.future_dated.len(), 1);
     assert!(source.review.future_dated[0].current);
     assert_eq!(source.review.future_dated[0].field, "password");
-    let backup = legacy.export_backup(BACKUP_PW).unwrap();
+    let backup = legacy
+        .export_backup(
+            legacy
+                .confirm_password(PW, GrantPurpose::ExportBackup)
+                .unwrap(),
+            BACKUP_PW,
+        )
+        .unwrap();
     assert_eq!(
         op_count(&legacy),
         before,
@@ -487,7 +532,14 @@ fn a_restored_passkey_signs_for_the_original_public_key() {
     let restored = fresh(fd.path());
     restored
         .import_file(
-            &phone.export_backup(BACKUP_PW).unwrap(),
+            &phone
+                .export_backup(
+                    phone
+                        .confirm_password("fresh master pw", GrantPurpose::ExportBackup)
+                        .unwrap(),
+                    BACKUP_PW,
+                )
+                .unwrap(),
             Some(BACKUP_PW),
             None,
             false,
@@ -542,7 +594,14 @@ fn restoring_again_skips_existing_ids_and_never_brings_back_purged_items() {
     let a = phone.save_item(&login("A", "a-pw")).unwrap();
     let b = phone.save_item(&login("B", "b-pw")).unwrap();
     let folder = phone.save_folder(None, "Work").unwrap();
-    let first = phone.export_backup(BACKUP_PW).unwrap();
+    let first = phone
+        .export_backup(
+            phone
+                .confirm_password("fresh master pw", GrantPurpose::ExportBackup)
+                .unwrap(),
+            BACKUP_PW,
+        )
+        .unwrap();
 
     let restored = fresh(fd.path());
     restored
@@ -584,7 +643,14 @@ fn restoring_again_skips_existing_ids_and_never_brings_back_purged_items() {
     let c = phone.save_item(&login("C", "c-pw")).unwrap();
     let report = restored
         .import_file(
-            &phone.export_backup(BACKUP_PW).unwrap(),
+            &phone
+                .export_backup(
+                    phone
+                        .confirm_password("fresh master pw", GrantPurpose::ExportBackup)
+                        .unwrap(),
+                    BACKUP_PW,
+                )
+                .unwrap(),
             Some(BACKUP_PW),
             None,
             true,
@@ -664,7 +730,14 @@ async fn a_restore_is_refused_where_the_vault_takes_no_changes() {
     let (ld, pd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let phone = fresh(pd.path());
     phone.save_item(&login("A", "a-pw")).unwrap();
-    let backup = phone.export_backup(BACKUP_PW).unwrap();
+    let backup = phone
+        .export_backup(
+            phone
+                .confirm_password("fresh master pw", GrantPurpose::ExportBackup)
+                .unwrap(),
+            BACKUP_PW,
+        )
+        .unwrap();
     let snapshot = phone.snapshot().unwrap();
     {
         let legacy = open(ld.path(), LEGACY_VAULT_FORMAT);
@@ -773,4 +846,228 @@ fn a_damaged_or_foreign_v2_backup_is_refused_before_anything_is_written() {
     );
     assert!(restored.restore_snapshot(&snap).is_err());
     assert_eq!(op_count(&restored), before);
+}
+
+fn state_dump(e: &Engine) -> String {
+    e.with_session(|s, _| Ok(format!("{:?}", s.state))).unwrap()
+}
+
+/// Whatever a dump of the unlocked process could show of the state (its `Debug` output) holds no
+/// secret value: saved, patched, synced in, conflicting, passkey, and after an unlock rebuild.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_unlocked_state_holds_no_plaintext_secret() {
+    let (pd, ld) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = open(pd.path(), CURRENT_VAULT_FORMAT);
+    phone.create_vault(PW, "Phone").unwrap();
+    phone.start_sync().await.unwrap();
+    let laptop = open(ld.path(), CURRENT_VAULT_FORMAT);
+    laptop
+        .join(
+            &phone.invite_start().unwrap().code,
+            &[addr(&phone)],
+            "laptop master pw",
+            "Laptop",
+        )
+        .await
+        .unwrap();
+    laptop.start_sync().await.unwrap();
+
+    let shared = phone
+        .save_item(&ItemInput {
+            totp: "CANARYTOTPSECRET".into(),
+            notes: "CANARY-notes-1".into(),
+            custom: vec![
+                CustomFieldData {
+                    id: None,
+                    label: "CANARY-label-hidden".into(),
+                    value: "CANARY-value-hidden".into(),
+                    hidden: true,
+                },
+                CustomFieldData {
+                    id: None,
+                    label: "CANARY-label-visible".into(),
+                    value: "CANARY-value-visible".into(),
+                    hidden: false,
+                },
+            ],
+            ..login("TITLE-VISIBLE", "CANARY-pw-1")
+        })
+        .unwrap();
+    phone
+        .save_item(&ItemInput {
+            kind: "card".into(),
+            title: "Card".into(),
+            card: Some(CardFields {
+                number: "CANARY-number".into(),
+                cvv: "CANARY-cvv".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    phone.update_login_password(&shared, "CANARY-pw-2").unwrap();
+    phone.passkey_create(&passkey_request()).unwrap();
+    sync(&phone, &laptop).await;
+    laptop.catch_up().unwrap();
+    edit_password_on_both(
+        &phone,
+        &laptop,
+        &shared,
+        "CANARY-pw-phone",
+        "CANARY-pw-laptop",
+    )
+    .await;
+    sync(&laptop, &phone).await;
+    sync(&phone, &laptop).await;
+    phone.catch_up().unwrap();
+    assert_eq!(phone.get_item(&shared).unwrap().conflicts.len(), 1);
+
+    let private_key = phone
+        .with_session(|s, _| {
+            let item = s
+                .state
+                .items
+                .values()
+                .find(|i| i.has(lp_core::model::keys::PASSKEY_PRIVATE_KEY))
+                .expect("the passkey item");
+            let key = s
+                .state
+                .reveal(item, lp_core::model::keys::PASSKEY_PRIVATE_KEY)?;
+            Ok(key.unwrap().as_text().unwrap().to_string())
+        })
+        .unwrap();
+    assert!(!private_key.is_empty());
+    let check = |e: &Engine, what: &str| {
+        let dump = state_dump(e);
+        assert!(
+            dump.contains("TITLE-VISIBLE"),
+            "{what}: Debug must print the state"
+        );
+        for secret in ["CANARY", &private_key] {
+            assert!(
+                !dump.contains(secret),
+                "{what}: plaintext {secret} in the state"
+            );
+        }
+    };
+    check(&phone, "phone");
+    check(&laptop, "laptop");
+    phone.lock();
+    phone.unlock(PW).unwrap();
+    check(&phone, "phone after unlock");
+}
+
+/// A synced op whose sealing fails once is read again by the next catch-up, not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_op_that_failed_to_seal_is_applied_by_the_next_catch_up() {
+    let (pd, ld) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (phone, laptop, shared, _) = rich_pair(pd.path(), ld.path()).await;
+    laptop.catch_up().unwrap();
+    phone.stop_sync();
+    laptop.stop_sync();
+    phone
+        .update_login_password(&shared, "after-failure")
+        .unwrap();
+    let replica = &laptop.ctx().unwrap().replica;
+    let ops = phone
+        .ctx()
+        .unwrap()
+        .replica
+        .ops_missing_for(&replica.version_vector().unwrap())
+        .unwrap();
+    assert!(!ops.is_empty());
+    {
+        // Under the session lock, so no background catch-up takes the injected failure.
+        let mut guard = laptop.session();
+        let s = guard.as_mut().unwrap();
+        replica.ingest(ops, &mut Vec::new()).unwrap();
+        s.state.fail_next_seal = true;
+        assert!(s.catch_up(replica).is_err());
+        assert_ne!(s.seen_version, replica.version());
+        assert!(s.catch_up(replica).unwrap());
+        assert_eq!(s.seen_version, replica.version());
+        assert_eq!(s.undecryptable, 0);
+    }
+    let password = laptop.field_secret(&shared, "password").unwrap();
+    assert_eq!(*password, "after-failure");
+}
+
+#[test]
+fn sealing_keys_are_open_only_during_a_session_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = fresh(dir.path());
+    let id = e.save_item(&login("Site", "pw")).unwrap();
+    let open_now = || e.session().as_ref().unwrap().state.keys_are_open();
+    assert!(!open_now());
+    let failed = e.with_session(|s, _| {
+        assert!(s.state.keys_are_open());
+        Err::<(), _>(EngineError::Locked)
+    });
+    assert!(failed.is_err());
+    assert!(!open_now());
+    assert_eq!(*e.field_secret(&id, "password").unwrap(), "pw");
+    assert!(!open_now());
+}
+
+#[test]
+fn the_session_keeps_the_vault_key_protected() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = fresh(dir.path());
+    let ctx = e.ctx().unwrap();
+    let (salt, params, blob) = unlock_meta(&ctx).unwrap();
+    let kek = derive_kek("fresh master pw", &salt, params).unwrap();
+    let on_disk = keys::open_vault_keys(&kek, b"vault", &ctx.vault_id, &ctx.me, &blob).unwrap();
+    e.with_session(|s, _| {
+        assert_eq!(*s.vk.open()?, on_disk.vk);
+        assert_eq!(format!("{:?}", s.vk), "ProtectedKey32(<redacted>)");
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Cost of sealing: materializes 5,000 items x 20 ops (two secret-class fields each) into a
+/// fresh state, with the fields sealed and with the same values under keys that stay plain.
+/// Signature checks and op decryption of a real unlock are the same in both and not measured.
+/// Run: `cargo test -p lp-engine --release -- --ignored seal_timing --nocapture`.
+#[test]
+#[ignore]
+fn seal_timing() {
+    use lp_core::hlc::Hlc;
+    use lp_core::model::{DataOp, FieldSet};
+    let author = lp_core::ids::DeviceId([1; 32]);
+    let ids: Vec<ItemId> = (0..5000).map(|_| ItemId::random().unwrap()).collect();
+    let time = |keys: [&str; 2]| {
+        let mut state = lp_core::materialize::VaultState::new().unwrap();
+        let start = std::time::Instant::now();
+        // As `Unlocked::rebuild` does; without it every value opens the sealing keys.
+        let _keys = state.open_keys().unwrap();
+        let mut seq = 0;
+        for round in 0..20u64 {
+            for item in &ids {
+                seq += 1;
+                let fields = keys
+                    .iter()
+                    .map(|k| FieldSet {
+                        key: (*k).into(),
+                        value: FieldValue::Text(format!("value-{round}-{k}-0123456789abcdef")),
+                        base: None,
+                    })
+                    .collect();
+                let hlc = Hlc {
+                    wall_ms: round + 1,
+                    counter: 0,
+                };
+                let op = DataOp::ItemSet {
+                    item: *item,
+                    hlc,
+                    fields,
+                };
+                state.apply(author, seq, &op).unwrap();
+            }
+        }
+        start.elapsed()
+    };
+    let plain = time(["x.password", "x.notes"]);
+    let sealed = time([lp_core::model::keys::PASSWORD, lp_core::model::keys::NOTES]);
+    println!("seal_timing: 100,000 ops, {plain:?} plain, {sealed:?} sealed");
 }

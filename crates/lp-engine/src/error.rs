@@ -55,6 +55,14 @@ pub enum EngineError {
         "sync with another device is still finishing; nothing was changed, try again in a moment"
     )]
     SyncStillRunning,
+    /// A master password check ([`crate::PasswordGrant`]) made for another action, or before
+    /// the vault was locked, unlocked again or replaced. Nothing was changed.
+    #[error("the master password check no longer applies; nothing was changed, please try again")]
+    PasswordCheckExpired,
+    /// Quick unlock was refused: the master password is needed first (after a restart, an OS
+    /// lock or "Lock and require password"; see `unlock_policy.rs`).
+    #[error("enter your master password: quick unlock is not available right now")]
+    PasswordRequired,
     #[error("sync is not running")]
     SyncNotRunning,
     #[error("no device inviting on this network; enter its address or scan its QR code")]

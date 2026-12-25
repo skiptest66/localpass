@@ -32,6 +32,11 @@ pub struct DeviceInfo {
     /// Whether `Engine::revoke` can remove it: another active device in a legacy vault. A
     /// format 2 vault removes devices by replacement (not available yet), so this is `false`.
     pub removable: bool,
+    /// Hidden from the list on this device ([`Engine::hide_device`]); still a member.
+    pub hidden: bool,
+    /// "older" or "newer" (by `added_ms`) when another entry has the same name, as after a
+    /// device left and joined again; `None` otherwise.
+    pub same_name_note: Option<String>,
 }
 
 pub(crate) fn status_name(s: DeviceStatus) -> &'static str {
@@ -126,21 +131,24 @@ impl InviteHandler for EngineInviteHandler {
             let engine = Engine {
                 inner: inner.ok_or("the app is shutting down")?,
             };
-            let approved = if engine.inner.config.auto_approve_joins {
-                true
+            let session = if engine.inner.config.auto_approve_joins {
+                // No per-request password check: only `lp invite --yes` (and tests) set this,
+                // and the CLI has just asked for the master password to unlock.
+                None
             } else {
-                let rx = engine.register_pairing_request(&request);
-                matches!(
+                let (rx, session) = engine.register_pairing_request(&request);
+                let approved = matches!(
                     tokio::time::timeout(pairing::APPROVAL_TIMEOUT - Duration::from_secs(5), rx)
                         .await,
                     Ok(Ok(true))
-                )
+                );
+                if !approved {
+                    return Ok(None);
+                }
+                Some(session)
             };
-            if !approved {
-                return Ok(None);
-            }
             engine
-                .author_device_added(&request)
+                .author_device_added(&request, session)
                 .map(Some)
                 .map_err(|e| e.to_string())
         })

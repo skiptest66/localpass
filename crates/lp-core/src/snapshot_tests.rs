@@ -69,23 +69,27 @@ fn legacy_state() -> (VaultState, ItemId, ItemId) {
                 ),
             ],
         ),
-    );
+    )
+    .unwrap();
     s.apply(
         dev(1),
         2,
         &legacy_set(a, 20, vec![(keys::PASSWORD, text("pw-2"), r(1, 1))]),
-    );
+    )
+    .unwrap();
     // Two devices change the password concurrently (same base).
     s.apply(
         dev(1),
         3,
         &legacy_set(a, 30, vec![(keys::PASSWORD, text("home"), r(1, 2))]),
-    );
+    )
+    .unwrap();
     s.apply(
         dev(2),
         1,
         &legacy_set(a, 31, vec![(keys::PASSWORD, text("work"), r(1, 2))]),
-    );
+    )
+    .unwrap();
     s.apply(
         dev(2),
         2,
@@ -97,12 +101,14 @@ fn legacy_state() -> (VaultState, ItemId, ItemId) {
                 (keys::TRASHED, FieldValue::Bool(true), None),
             ],
         ),
-    );
+    )
+    .unwrap();
     s.apply(
         dev(1),
         4,
         &legacy_set(gone, 41, vec![(keys::TITLE, text("Gone"), None)]),
-    );
+    )
+    .unwrap();
     s.apply(
         dev(1),
         5,
@@ -113,7 +119,8 @@ fn legacy_state() -> (VaultState, ItemId, ItemId) {
                 counter: 0,
             },
         },
-    );
+    )
+    .unwrap();
     let (kept, deleted) = (
         FolderId(uuid::Uuid::from_u128(10)),
         FolderId(uuid::Uuid::from_u128(11)),
@@ -134,7 +141,8 @@ fn legacy_state() -> (VaultState, ItemId, ItemId) {
                 },
                 name: name.map(str::to_string),
             },
-        );
+        )
+        .unwrap();
     }
     s.apply(
         dev(2),
@@ -148,7 +156,8 @@ fn legacy_state() -> (VaultState, ItemId, ItemId) {
             name: "Laptop".into(),
             platform: "windows".into(),
         },
-    );
+    )
+    .unwrap();
     (s, a, b)
 }
 
@@ -165,6 +174,7 @@ fn snap(state: &VaultState, format: u32) -> VaultSnapshot {
         &BTreeSet::new(),
         0,
     )
+    .unwrap()
 }
 
 type NormField = Vec<(FieldValue, Option<Option<usize>>)>;
@@ -187,7 +197,7 @@ fn normal(state: &VaultState) -> (Vec<NormItem>, Vec<String>) {
                             let base = e
                                 .base
                                 .map(|b| entries.iter().position(|x| x.stamp.op_ref() == b));
-                            (e.value.clone(), base)
+                            ((*state.open_entry(it, k, e).unwrap()).clone(), base)
                         })
                         .collect();
                     (k.clone(), norm)
@@ -210,7 +220,7 @@ fn replay_into(snapshot: &VaultSnapshot, target: &mut VaultState, me: u8, first_
     let first_seq = 1;
     let ops = plan.build(dev(me), first_seq, first_lamport).unwrap();
     for (i, op) in ops.iter().enumerate() {
-        target.apply(dev(me), first_seq + i as u64, op);
+        target.apply(dev(me), first_seq + i as u64, op).unwrap();
     }
 }
 
@@ -380,15 +390,18 @@ fn replay_restores_order_history_conflicts_and_tombstones() {
     replay_into(&s, &mut target, 7, 5);
     assert_eq!(normal(&target), normal(&state));
     let (src, dst) = (&state.items[&a], &target.items[&a]);
-    assert_eq!(dst.text(keys::PASSWORD), Some("work"));
-    let alts = |i: &crate::materialize::ItemState| -> Vec<FieldValue> {
+    assert_eq!(
+        *target.reveal(dst, keys::PASSWORD).unwrap().unwrap(),
+        text("work")
+    );
+    let alts = |st: &VaultState, i: &crate::materialize::ItemState| -> Vec<FieldValue> {
         i.conflicts(keys::PASSWORD)
             .into_iter()
-            .map(|e| e.value.clone())
+            .map(|e| (*st.open_entry(i, keys::PASSWORD, e).unwrap()).clone())
             .collect()
     };
-    assert_eq!(alts(dst), alts(src));
-    assert_eq!(alts(dst), vec![text("home")]);
+    assert_eq!(alts(&target, dst), alts(&state, src));
+    assert_eq!(alts(&target, dst), vec![text("home")]);
     // Every restored value is the restoring device's, in format 2.
     for it in target.items.values() {
         for e in it.fields.values().flatten() {
@@ -398,15 +411,17 @@ fn replay_restores_order_history_conflicts_and_tombstones() {
     }
     // The purged id stays purged: a later edit of it is ignored.
     let gone = ItemId(uuid::Uuid::from_u128(3));
-    target.apply(
-        dev(7),
-        100,
-        &DataOp::ItemSet {
-            item: gone,
-            hlc: lt(1_000),
-            fields: vec![],
-        },
-    );
+    target
+        .apply(
+            dev(7),
+            100,
+            &DataOp::ItemSet {
+                item: gone,
+                hlc: lt(1_000),
+                fields: vec![],
+            },
+        )
+        .unwrap();
     assert!(!target.items.contains_key(&gone));
     // Snapshotting the restored state and replaying again gives the same content.
     let again = VaultSnapshot::capture(
@@ -415,7 +430,8 @@ fn replay_restores_order_history_conflicts_and_tombstones() {
         Provenance::default(),
         &BTreeSet::new(),
         0,
-    );
+    )
+    .unwrap();
     again.validate().unwrap();
     let mut third = VaultState::default();
     replay_into(&again, &mut third, 8, 1);
@@ -429,37 +445,43 @@ fn replay_skips_ids_the_target_has_and_keeps_its_tombstones() {
     let mut target = VaultState::default();
     let gone = ItemId(uuid::Uuid::from_u128(3));
     // The target already has item `a` (its own content), and purged `b`.
-    target.apply(
-        dev(7),
-        1,
-        &DataOp::ItemSet {
-            item: a,
-            hlc: lt(1),
-            fields: vec![FieldSet {
-                key: keys::TITLE.into(),
-                value: text("Mine"),
-                base: None,
-            }],
-        },
-    );
-    target.apply(
-        dev(7),
-        2,
-        &DataOp::ItemPurge {
-            item: b,
-            hlc: lt(2),
-        },
-    );
+    target
+        .apply(
+            dev(7),
+            1,
+            &DataOp::ItemSet {
+                item: a,
+                hlc: lt(1),
+                fields: vec![FieldSet {
+                    key: keys::TITLE.into(),
+                    value: text("Mine"),
+                    base: None,
+                }],
+            },
+        )
+        .unwrap();
+    target
+        .apply(
+            dev(7),
+            2,
+            &DataOp::ItemPurge {
+                item: b,
+                hlc: lt(2),
+            },
+        )
+        .unwrap();
     // ... and has `gone` live (the source's purge must not delete it).
-    target.apply(
-        dev(7),
-        3,
-        &DataOp::ItemSet {
-            item: gone,
-            hlc: lt(3),
-            fields: vec![],
-        },
-    );
+    target
+        .apply(
+            dev(7),
+            3,
+            &DataOp::ItemSet {
+                item: gone,
+                hlc: lt(3),
+                fields: vec![],
+            },
+        )
+        .unwrap();
     let plan = plan_replay(&s, &ReplayTarget::of(&target)).unwrap();
     assert_eq!(plan.report.skipped_items, vec![a]);
     assert_eq!(plan.report.skipped_purged_items, vec![b]);
@@ -468,7 +490,7 @@ fn replay_skips_ids_the_target_has_and_keeps_its_tombstones() {
     assert_eq!(plan.report.folders, 2);
     let ops = plan.build(dev(7), 4, 4).unwrap();
     for (i, op) in ops.iter().enumerate() {
-        target.apply(dev(7), 4 + i as u64, op);
+        target.apply(dev(7), 4 + i as u64, op).unwrap();
     }
     assert_eq!(target.items[&a].text(keys::TITLE), Some("Mine"));
     assert!(target.items.contains_key(&gone));
@@ -481,47 +503,51 @@ fn replay_splits_values_that_no_longer_fit_one_op_and_keeps_bases() {
     let item = ItemId(uuid::Uuid::from_u128(5));
     let big = |c: char| text(&c.to_string().repeat(30_000));
     let mut state = VaultState::default();
-    state.apply(
-        dev(1),
-        1,
-        &DataOp::ItemSet {
-            item,
-            hlc: lt(1),
-            fields: vec![
-                FieldSet {
-                    key: "custom.a".into(),
-                    value: big('a'),
-                    base: None,
-                },
-                FieldSet {
-                    key: "custom.b".into(),
-                    value: big('b'),
-                    base: None,
-                },
-            ],
-        },
-    );
+    state
+        .apply(
+            dev(1),
+            1,
+            &DataOp::ItemSet {
+                item,
+                hlc: lt(1),
+                fields: vec![
+                    FieldSet {
+                        key: "custom.a".into(),
+                        value: big('a'),
+                        base: None,
+                    },
+                    FieldSet {
+                        key: "custom.b".into(),
+                        value: big('b'),
+                        base: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
     // A small later op whose bases name the first one.
-    state.apply(
-        dev(1),
-        2,
-        &DataOp::ItemSet {
-            item,
-            hlc: lt(2),
-            fields: vec![
-                FieldSet {
-                    key: "custom.a".into(),
-                    value: text("a2"),
-                    base: r(1, 1),
-                },
-                FieldSet {
-                    key: "custom.b".into(),
-                    value: text("b2"),
-                    base: r(1, 1),
-                },
-            ],
-        },
-    );
+    state
+        .apply(
+            dev(1),
+            2,
+            &DataOp::ItemSet {
+                item,
+                hlc: lt(2),
+                fields: vec![
+                    FieldSet {
+                        key: "custom.a".into(),
+                        value: text("a2"),
+                        base: r(1, 1),
+                    },
+                    FieldSet {
+                        key: "custom.b".into(),
+                        value: text("b2"),
+                        base: r(1, 1),
+                    },
+                ],
+            },
+        )
+        .unwrap();
     let s = snap_logical(&state);
     let plan = plan_replay(&s, &ReplayTarget::default()).unwrap();
     assert_eq!(
@@ -534,7 +560,7 @@ fn replay_splits_values_that_no_longer_fit_one_op_and_keeps_bases() {
     }
     let mut target = VaultState::default();
     for (i, op) in ops.iter().enumerate() {
-        target.apply(dev(7), 1 + i as u64, op);
+        target.apply(dev(7), 1 + i as u64, op).unwrap();
     }
     assert_eq!(normal(&target), normal(&state));
 }
@@ -546,7 +572,8 @@ fn snap_logical(state: &VaultState) -> VaultSnapshot {
         Provenance::default(),
         &BTreeSet::new(),
         0,
-    );
+    )
+    .unwrap();
     s.validate().unwrap();
     s
 }
@@ -555,19 +582,21 @@ fn snap_logical(state: &VaultState) -> VaultSnapshot {
 fn bases_outside_the_snapshot_are_dropped_and_counted() {
     let item = ItemId(uuid::Uuid::from_u128(6));
     let mut state = VaultState::default();
-    state.apply(
-        dev(1),
-        1,
-        &DataOp::ItemSet {
-            item,
-            hlc: lt(5),
-            fields: vec![FieldSet {
-                key: keys::NOTES.into(),
-                value: text("n"),
-                base: r(4, 99),
-            }],
-        },
-    );
+    state
+        .apply(
+            dev(1),
+            1,
+            &DataOp::ItemSet {
+                item,
+                hlc: lt(5),
+                fields: vec![FieldSet {
+                    key: keys::NOTES.into(),
+                    value: text("n"),
+                    base: r(4, 99),
+                }],
+            },
+        )
+        .unwrap();
     let plan = plan_replay(&snap_logical(&state), &ReplayTarget::default()).unwrap();
     assert_eq!(plan.report.unresolved_bases, 1);
     let ops = plan.build(dev(7), 1, 1).unwrap();
@@ -618,7 +647,7 @@ fn provenance_is_data_only() {
             revoked_ms: 9,
         }
     );
-    let s = VaultSnapshot::capture(&state, source(1), p, &BTreeSet::new(), 0);
+    let s = VaultSnapshot::capture(&state, source(1), p, &BTreeSet::new(), 0).unwrap();
     let back = VaultSnapshot::decode(&s.encode().unwrap()).unwrap();
     assert_eq!(back.provenance, s.provenance);
 }

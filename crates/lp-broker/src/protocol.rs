@@ -46,6 +46,7 @@ use lp_core::passkey::{
 use lp_core::status::VaultStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::clients::ClientKind;
 
@@ -96,7 +97,7 @@ pub enum ServerMessage {
     Paired {
         #[serde(rename = "clientId")]
         client_id: String,
-        secret: String,
+        secret: Zeroizing<String>,
         status: VaultStatus,
     },
     Denied,
@@ -169,7 +170,7 @@ pub enum Request {
     SaveLogin {
         origin: String,
         username: String,
-        password: String,
+        password: Zeroizing<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
@@ -185,7 +186,7 @@ pub enum Request {
     CheckLogin {
         origin: String,
         username: String,
-        password: String,
+        password: Zeroizing<String>,
     },
     GeneratePassword {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,7 +407,7 @@ mod tests {
         // A paired message never shows its secret when printed.
         let paired = ServerMessage::Paired {
             client_id: "c".into(),
-            secret: "very-secret".into(),
+            secret: "very-secret".to_string().into(),
             status: VaultStatus::Unlocked,
         };
         assert!(!format!("{paired:?}").contains("very-secret"));
@@ -455,7 +456,7 @@ mod tests {
         let check = Request::CheckLogin {
             origin: String::new(),
             username: String::new(),
-            password: String::new(),
+            password: Zeroizing::default(),
         };
         assert!(
             !check.allowed_for_provider() && !check.provider_only() && !check.is_interactive(),
@@ -472,7 +473,7 @@ mod tests {
         assert!(matches!(
             env.request,
             Request::CheckLogin { ref origin, ref username, ref password }
-                if origin == "https://example.com" && username == "alice" && password == "pw"
+                if origin == "https://example.com" && username == "alice" && password.as_str() == "pw"
         ));
         // Every field is required, as for `saveLogin`.
         assert!(
@@ -481,6 +482,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// The secrets are wiped on drop, which must not show on the wire.
+    #[test]
+    fn secret_fields_are_plain_strings_on_the_wire() {
+        let password = "p\"ä\n";
+        for wire in [
+            serde_json::json!({"id": 1, "op": "saveLogin", "origin": "o", "username": "u", "password": password}),
+            serde_json::json!({"id": 1, "op": "checkLogin", "origin": "o", "username": "u", "password": password}),
+        ] {
+            let parsed: RequestEnvelope = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+        }
+        let paired = r#"{"type":"paired","clientId":"c","secret":"AQID","status":"unlocked"}"#;
+        let message: ServerMessage = serde_json::from_str(paired).unwrap();
+        assert!(
+            matches!(message, ServerMessage::Paired { ref secret, .. } if secret.as_str() == "AQID")
+        );
+        assert_eq!(serde_json::to_string(&message).unwrap(), paired);
     }
 
     #[test]
@@ -547,7 +567,7 @@ mod tests {
                 Request::SaveLogin {
                     origin: "https://example.com".into(),
                     username: "a".into(),
-                    password: "b".into(),
+                    password: "b".to_string().into(),
                     title: None,
                 },
                 "saveLogin",
@@ -556,7 +576,7 @@ mod tests {
                 Request::CheckLogin {
                     origin: "https://example.com".into(),
                     username: "a".into(),
-                    password: "b".into(),
+                    password: "b".to_string().into(),
                 },
                 "checkLogin",
             ),

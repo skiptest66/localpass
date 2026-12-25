@@ -35,7 +35,9 @@ use crate::channel::{
 };
 use crate::check::{Action, Session, UnlockOutcome, UserCheck};
 use crate::clients::{ClientKind, ClientRecord, ClientStore};
-use crate::framing::{MAX_MESSAGE, read_message, read_message_timed, write_message};
+use crate::framing::{
+    MAX_MESSAGE, read_message, read_message_timed, to_secret_vec, wipe, write_message,
+};
 use crate::protocol::{
     AssertedPasskey, ClientMessage, PROTOCOL_VERSION, Request, RequestEnvelope, ResponseEnvelope,
     ServerMessage, UserVerification,
@@ -336,7 +338,7 @@ async fn send_sealed<W: AsyncWrite + Unpin>(
     sealer: &Sealer,
     message: &ServerMessage,
 ) -> std::io::Result<()> {
-    let bytes = Zeroizing::new(serde_json::to_vec(message).expect("server messages serialize"));
+    let bytes = to_secret_vec(message).expect("server messages serialize");
     let frames = sealer.seal(&bytes).map_err(std::io::Error::other)?;
     for frame in frames {
         write_message(w, &frame).await?;
@@ -646,10 +648,9 @@ impl<H: Host> Broker<H> {
         // Responses go through one writer task so slow requests (waiting for the user) don't
         // hold up quick ones on the same connection. It is the only writer, so the chunks of one
         // answer are never mixed with another's.
-        let (out, mut queue) = mpsc::channel::<Vec<u8>>(32);
+        let (out, mut queue) = mpsc::channel::<Zeroizing<Vec<u8>>>(32);
         let writer_task = tokio::spawn(async move {
             'answers: while let Some(bytes) = queue.recv().await {
-                let bytes = Zeroizing::new(bytes);
                 let frames = match sealer.seal(&bytes) {
                     Ok(frames) => frames,
                     // Nothing this big is queued (replies are checked first); skip it rather
@@ -705,7 +706,11 @@ impl<H: Host> Broker<H> {
                     // A request we don't understand: answer it if it has an id, else hang up.
                     let id = serde_json::from_slice::<Value>(&bytes)
                         .ok()
-                        .and_then(|v| v.get("id").and_then(Value::as_u64));
+                        .and_then(|mut v| {
+                            let id = v.get("id").and_then(Value::as_u64);
+                            wipe(&mut v);
+                            id
+                        });
                     let Some(id) = id else { break };
                     let reply = ResponseEnvelope::failure(
                         id,
@@ -714,7 +719,7 @@ impl<H: Host> Broker<H> {
                     );
                     // Never wait for room: a peer that does not read its answers gets hung up on.
                     if out
-                        .try_send(serde_json::to_vec(&reply).expect("serializes"))
+                        .try_send(to_secret_vec(&reply).expect("serializes"))
                         .is_err()
                     {
                         break;
@@ -730,7 +735,7 @@ impl<H: Host> Broker<H> {
                     "too many requests are waiting; try again when some have finished",
                 );
                 if out
-                    .try_send(serde_json::to_vec(&reply).expect("serializes"))
+                    .try_send(to_secret_vec(&reply).expect("serializes"))
                     .is_err()
                 {
                     break;
@@ -741,15 +746,19 @@ impl<H: Host> Broker<H> {
             let out = out.clone();
             let client = client.clone();
             requests.spawn(async move {
-                let reply = match broker.dispatch(&client, envelope.request).await {
+                let mut reply = match broker.dispatch(&client, envelope.request).await {
                     Ok(result) => ResponseEnvelope::success(envelope.id, result),
                     Err(e) => ResponseEnvelope::failure(envelope.id, e.code, e.message),
                 };
-                let mut bytes = serde_json::to_vec(&reply).expect("serializes");
+                let mut bytes = to_secret_vec(&reply).expect("serializes");
+                // `fillLogin` and `generatePassword` answer with a password.
+                if let Some(result) = &mut reply.result {
+                    wipe(result);
+                }
                 if bytes.len() > MAX_MESSAGE {
                     // Say so instead of dropping the answer: the client would wait for it.
                     let size = bytes.len();
-                    bytes = serde_json::to_vec(&ResponseEnvelope::failure(
+                    bytes = to_secret_vec(&ResponseEnvelope::failure(
                         envelope.id,
                         "tooLarge",
                         format!("the answer ({size} bytes) is too large to send"),
@@ -979,23 +988,23 @@ impl<H: Host> Broker<H> {
             return None;
         };
         let now = now_ms();
+        let secret = Zeroizing::new(random_bytes::<32>().ok()?);
         let record = ClientRecord {
             id: b64u::encode(&random_bytes::<16>().ok()?),
             name: prompt.name,
             kind,
-            secret: random_bytes::<32>().ok()?.to_vec(),
+            secret: Zeroizing::new(secret.to_vec()),
             created_ms: now,
             last_used_ms: now,
         };
         self.host.clients().insert(record.clone()).ok()?;
         info!(kind = ?record.kind, "paired a new broker client");
-        let secret = Zeroizing::new(b64u::encode(&record.secret));
         send_sealed(
             writer,
             &sealer,
             &ServerMessage::Paired {
                 client_id: record.id.clone(),
-                secret: secret.to_string(),
+                secret: Zeroizing::new(b64u::encode(&record.secret)),
                 status: self.host.engine().status(),
             },
         )
@@ -1556,7 +1565,7 @@ impl<H: Host> Broker<H> {
                 let password = self
                     .engine(move |_| Engine::generate_password(&options))
                     .await?;
-                to_value(&json!({ "password": password.as_str() }))
+                Ok(json!({ "password": password.as_str() }))
             }
             Request::PasskeyCandidates {
                 origin,

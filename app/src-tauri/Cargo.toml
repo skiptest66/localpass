@@ -50,6 +50,11 @@ ashpd = { version = "0.13", default-features = false, features = ["tokio", "scre
 # The device secret and the paired clients are sealed with a key in the desktop keyring.
 lp-engine = { workspace = true, features = ["keyring"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# `clock_gettime(CLOCK_BOOTTIME)` for the boot time when the kernel's boot id is unreadable
+# (`boot_id` in lib.rs).
+libc.workspace = true
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 # Native access to Android document-provider selections. No webview filesystem permissions.
@@ -72,10 +77,14 @@ windows = { version = "0.62", features = [
     # Locking the vault on suspend and on screen lock (session_watch.rs).
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
+    # The boot time when the boot counter is missing (`boot_id` in lib.rs).
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# The logon session for the boot id (`windows_logon_session` in lib.rs); features from the workspace.
+windows-sys.workspace = true
 # The async types the `windows` crate hands out (already in the dependency tree); needed to
 # cancel a pending Windows Hello check.
 windows-future.workspace = true

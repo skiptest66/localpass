@@ -75,6 +75,7 @@ fn code(e: &EngineError) -> &'static str {
         EngineError::Locked => "locked",
         EngineError::NoVault => "noVault",
         EngineError::WrongPassword => "wrongPassword",
+        EngineError::PasswordRequired => "passwordRequired",
         EngineError::NotFound(_) => "notFound",
         EngineError::Invalid(_) | EngineError::Core(_) => "invalid",
         // No new wire code before the coordinated protocol upgrade: Kotlin already handles
@@ -106,10 +107,15 @@ fn to_value<T: serde::Serialize>(value: &T) -> Result<Value> {
 
 fn run(engine: &Engine, call: Call) -> Result<Value> {
     match call {
-        Call::Status => Ok(json!({
-            "status": status_name(engine.status()),
-            "quickUnlock": engine.quick_unlock_enabled(),
-        })),
+        Call::Status => {
+            let (allowed_now, password_reason) = engine.quick_unlock_state();
+            Ok(json!({
+                "status": status_name(engine.status()),
+                // Offer biometrics only when they may be used now; else the password form.
+                "quickUnlock": allowed_now,
+                "passwordReason": password_reason,
+            }))
+        }
         Call::UnlockPassword { password } => {
             engine.unlock(&password)?;
             Ok(Value::Null)

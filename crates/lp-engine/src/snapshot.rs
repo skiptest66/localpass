@@ -125,8 +125,8 @@ pub(crate) fn sign_replay(
 }
 
 /// `s`'s whole state as a snapshot of the vault behind `replica` (whose log `s` was built
-/// from). Writes nothing.
-pub(crate) fn capture(s: &Unlocked, replica: &Replica) -> Result<VaultSnapshot> {
+/// from), dated `taken_ms`. Writes nothing.
+pub(crate) fn capture(s: &Unlocked, replica: &Replica, taken_ms: u64) -> Result<VaultSnapshot> {
     let version = replica.op_version();
     let format = match version {
         OpVersion::V1 => LEGACY_VAULT_FORMAT,
@@ -147,23 +147,23 @@ pub(crate) fn capture(s: &Unlocked, replica: &Replica) -> Result<VaultSnapshot> 
         .collect();
     let provenance = Provenance::capture(&s.state.devices, &roster, &replica.view());
     // `applied` is exactly what the state was built from.
-    let source = SnapshotSource::new(replica.vault_id(), format, &s.applied, now_ms())?;
+    let source = SnapshotSource::new(replica.vault_id(), format, &s.applied, taken_ms)?;
     Ok(VaultSnapshot::capture(
         &s.state,
         source,
         provenance,
         &s.flagged,
         s.undecryptable as u64,
-    ))
+    )?)
 }
 
 impl Engine {
     /// The unlocked vault's whole state as a lossless snapshot. Works for a current vault and
     /// for a migration-required (legacy) one; an unsupported vault is never unlocked.
-    pub fn snapshot(&self) -> Result<VaultSnapshot> {
+    pub(crate) fn snapshot(&self) -> Result<VaultSnapshot> {
         let ctx = self.ctx()?;
         ctx.format.check_readable()?;
-        self.with_ctx_session(&ctx, |s, ctx| capture(s, &ctx.replica))
+        self.with_ctx_session(&ctx, |s, ctx| capture(s, &ctx.replica, now_ms()))
     }
 
     /// Replays `snapshot` into this vault: item and folder ids, every field's values in their
@@ -210,8 +210,9 @@ impl Engine {
                 .filter(|l| *l <= MAX_LAMPORT)
                 .ok_or(EngineError::ClockExhausted)?;
 
+            let vk = s.vk.open()?;
             let blob = sealed_archive(
-                &s.vk,
+                &vk,
                 &ctx.vault_id,
                 &ctx.me,
                 ctx.replica.store().meta_get(PROVENANCE_ARCHIVE)?.as_deref(),
@@ -219,7 +220,6 @@ impl Engine {
             )?;
 
             let mut built: Vec<DataOp<LogicalTime>> = Vec::new();
-            let (vk, sk) = (&s.vk, &s.sk);
             let written = ctx.replica.append_local_data_batch(
                 &[
                     (meta::CLOCK_LAMPORT, &last.to_be_bytes()),
@@ -229,8 +229,8 @@ impl Engine {
                     sign_replay(
                         &plan,
                         ctx.vault_id,
-                        vk,
-                        sk,
+                        &vk,
+                        &s.sk,
                         first_seq,
                         first,
                         fail_at,
@@ -238,6 +238,7 @@ impl Engine {
                     )
                 },
             );
+            drop(vk);
             let written = match written {
                 Ok(w) => w,
                 Err(e) => {
@@ -245,10 +246,16 @@ impl Engine {
                     return Err(e.into());
                 }
             };
-            for (signed, op) in written.iter().zip(&built) {
-                s.state.apply(ctx.me, signed.seq(), op);
-                s.applied.insert(ctx.me, signed.seq());
-            }
+            let applied = written
+                .iter()
+                .zip(&built)
+                .try_for_each(|(signed, op)| -> Result<()> {
+                    s.state.apply(ctx.me, signed.seq(), op)?;
+                    s.applied.insert(ctx.me, signed.seq());
+                    Ok(())
+                });
+            wipe_ops(&mut built);
+            applied?;
             let now = now_ms();
             s.clock.observe(
                 OpTime::Logical(LogicalTime {
@@ -257,7 +264,6 @@ impl Engine {
                 }),
                 now,
             );
-            wipe_ops(&mut built);
             Ok(report)
         })?;
         if report.ops > 0 {
@@ -270,7 +276,7 @@ impl Engine {
     pub fn provenance_archive(&self) -> Result<Vec<ProvenanceRecord>> {
         self.with_session(|s, ctx| {
             open_archive(
-                &s.vk,
+                &*s.vk.open()?,
                 &ctx.vault_id,
                 &ctx.me,
                 ctx.replica.store().meta_get(PROVENANCE_ARCHIVE)?.as_deref(),

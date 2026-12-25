@@ -380,7 +380,7 @@ fn seal_data_op<T: Serialize>(
         }
         rejoin.check()?;
     }
-    let plain = zeroize::Zeroizing::new(cbor::to_vec(op)?);
+    let plain = cbor::to_secret_vec(op)?;
     if plain.len() > MAX_DATA_OP_LEN {
         return Err(CoreError::Invalid(format!(
             "item is too large ({} bytes, limit {MAX_DATA_OP_LEN})",

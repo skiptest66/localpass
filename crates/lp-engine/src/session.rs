@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use lp_core::CoreError;
 use lp_core::clock::{OpClock, OpTime};
-use lp_core::crypto::{Key32, SigningKey};
+use lp_core::crypto::{Key32, ProtectedKey32, SigningKey};
 use lp_core::hlc::now_ms;
 use lp_core::ids::OpRef;
 use lp_core::materialize::VaultState;
@@ -17,7 +17,7 @@ use tracing::warn;
 use crate::{EngineError, Result};
 
 pub(crate) struct Unlocked {
-    pub vk: Key32,
+    pub vk: ProtectedKey32,
     pub sk: SigningKey,
     /// Legacy HLC or format 2 Lamport clock, matching the vault's op version. Seeded from the
     /// persisted value and every applied op before any local write.
@@ -34,18 +34,19 @@ pub(crate) struct Unlocked {
 }
 
 impl Unlocked {
-    /// Decrypts and folds the whole log. `clock` must match the replica's op version.
-    pub fn load(vk: Key32, sk: SigningKey, replica: &Replica, clock: OpClock) -> Result<Self> {
+    /// Decrypts and folds the whole log. `clock` must match the replica's op version. `vk` is
+    /// borrowed so that the caller's key is wiped where it lies; moving it would leave a copy.
+    pub fn load(vk: &Key32, sk: SigningKey, replica: &Replica, clock: OpClock) -> Result<Self> {
         if clock.version() != replica.op_version() {
             return Err(EngineError::Invalid(
                 "the clock does not match the vault format".into(),
             ));
         }
         let mut s = Self {
-            vk,
+            vk: ProtectedKey32::new(vk)?,
             sk,
             clock,
-            state: VaultState::default(),
+            state: VaultState::new()?,
             applied: VersionVector::new(),
             roster_len: 0,
             seen_version: 0,
@@ -66,17 +67,22 @@ impl Unlocked {
     }
 
     fn rebuild(&mut self, replica: &Replica) -> Result<()> {
+        // Before anything is cleared: a failure here leaves the session as it was.
+        let snapshot = replica.snapshot_since(&VersionVector::new())?;
+        let vk = self.vk.open()?;
         self.state.wipe();
-        self.state = VaultState::default();
+        self.state = VaultState::new()?;
         self.applied.clear();
         self.flagged.clear();
         self.undecryptable = 0;
-        let snapshot = replica.snapshot_since(&VersionVector::new())?;
-        self.seen_version = snapshot.version;
+        let _keys = self.state.open_keys()?;
+        // Only after `applied` was cleared: until then a changed roster must rebuild again.
         self.roster_len = snapshot.roster_len;
         for op in &snapshot.ops {
-            self.apply(replica, &snapshot.view, op);
+            self.apply(&vk, replica, &snapshot.view, op)?;
         }
+        // Only now: callers skip `catch_up` when this equals the replica's version.
+        self.seen_version = snapshot.version;
         let now = now_ms();
         self.clock
             .observe(OpTime::Legacy(self.state.max_hlc()), now);
@@ -98,35 +104,59 @@ impl Unlocked {
             self.rebuild(replica)?;
             return Ok(true);
         }
+        let vk = self.vk.open()?;
+        let _keys = self.state.open_keys()?;
         for op in &snapshot.ops {
-            self.apply(replica, &snapshot.view, op);
+            self.apply(&vk, replica, &snapshot.view, op)?;
         }
         self.seen_version = snapshot.version;
         Ok(!snapshot.ops.is_empty())
     }
 
-    fn apply(&mut self, replica: &Replica, view: &RosterView, op: &SignedOp) {
+    /// Folds in one op and marks it applied, unless sealing its secrets failed: then the next
+    /// `catch_up` reads it again.
+    fn apply(
+        &mut self,
+        vk: &Key32,
+        replica: &Replica,
+        view: &RosterView,
+        op: &SignedOp,
+    ) -> Result<()> {
+        self.fold(vk, replica, view, op)?;
         let entry = self.applied.entry(op.author()).or_insert(0);
         *entry = (*entry).max(op.seq());
+        Ok(())
+    }
+
+    fn fold(
+        &mut self,
+        vk: &Key32,
+        replica: &Replica,
+        view: &RosterView,
+        op: &SignedOp,
+    ) -> Result<()> {
         if op.class() != OpClass::Data {
-            return;
+            return Ok(());
         }
         // The replica never stores another format's op; never read one if it is there anyway.
         if op.version() != replica.op_version() {
             self.undecryptable += 1;
             warn!(op = ?op.op_ref(), "op of another format ignored");
-            return;
+            return Ok(());
         }
         let policy = view.data_policy(&op.author(), op.seq());
         if policy == DataPolicy::Skip {
-            return;
+            return Ok(());
         }
-        match op.decode_data(&self.vk) {
-            Ok(data) => {
+        match op.decode_data(vk) {
+            Ok(mut data) => {
                 if let Some(time) = data.time() {
                     self.clock.observe(time, now_ms());
                 }
-                self.state.apply(op.author(), op.seq(), &data);
+                let applied = self.state.apply(op.author(), op.seq(), &data);
+                // The state holds its own copy; do not leave the decoded plaintext in freed heap.
+                lp_core::snapshot::wipe_ops(std::slice::from_mut(&mut data));
+                applied?;
                 if policy == DataPolicy::ApplyFlagged {
                     self.flagged.insert(op.op_ref());
                 }
@@ -136,6 +166,7 @@ impl Unlocked {
                 warn!(op = ?op.op_ref(), error = %e, "could not decrypt op");
             }
         }
+        Ok(())
     }
 }
 

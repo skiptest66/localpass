@@ -14,6 +14,14 @@ export interface Settings {
   duplicatesIncludeSubdomains: boolean;
 }
 
+/** Why quick unlock is not available now (`lp_engine::unlock_policy`). */
+export type PasswordReason = "boot" | "osLock" | "manual" | "appRestart";
+
+export interface UnlockPolicy {
+  requireAfterOsLock: boolean;
+  memoryOnly: boolean;
+}
+
 export interface AppInfo {
   status: VaultStatus;
   /** The vault is in an older format: read-only and no sync until it is upgraded. */
@@ -25,7 +33,15 @@ export interface AppInfo {
   suggestedDeviceName: string;
   platform: string;
   version: string;
-  quickUnlock: { kind: "windowsHello" | "biometric" | "none"; available: boolean; enabled: boolean };
+  quickUnlock: {
+    kind: "windowsHello" | "biometric" | "none";
+    available: boolean;
+    enabled: boolean;
+    /** Quick unlock may be used for the next unlock (issue #4). */
+    allowedNow: boolean;
+    /** Why the master password is needed now; null when it is not (or quick unlock is off). */
+    passwordReason: PasswordReason | null;
+  };
   settings: Settings;
 }
 
@@ -202,6 +218,10 @@ export interface DeviceInfo {
   addrs: string[];
   /** False in a format 2 vault: a device is removed by replacing the vault (not available yet). */
   removable: boolean;
+  /** Hidden from the list on this device only; still a member. */
+  hidden: boolean;
+  /** "older" | "newer" when another entry has the same name. */
+  sameNameNote: "older" | "newer" | null;
 }
 
 export interface InviteInfo {
@@ -582,7 +602,12 @@ export const api = {
   // `auto`: the unlock screen offering Hello by itself; the app refuses ("hidden") while its window is hidden.
   unlockQuick: (auto = false) => invoke<void>("unlock_quick", { auto }),
   lock: () => invoke<void>("lock"),
-  quickUnlockEnable: () => invoke<void>("quick_unlock_enable"),
+  lockRequirePassword: () => invoke<void>("lock_require_password"),
+  unlockPolicy: () => invoke<UnlockPolicy>("unlock_policy"),
+  // `password` is needed only to turn a setting off.
+  setUnlockPolicy: (policy: UnlockPolicy, password?: string) =>
+    invoke<void>("set_unlock_policy", { requireAfterOsLock: policy.requireAfterOsLock, memoryOnly: policy.memoryOnly, password: password ?? null }),
+  quickUnlockEnable: (password: string) => invoke<void>("quick_unlock_enable", { password }),
   quickUnlockDisable: () => invoke<void>("quick_unlock_disable"),
   changePassword: (old: string, next: string) => invoke<void>("change_password", { old, new: next }),
 
@@ -615,9 +640,11 @@ export const api = {
   devices: () => invoke<DeviceInfo[]>("devices"),
   renameDevice: (name: string) => invoke<void>("rename_device", { name }),
   revokeDevice: (id: string) => invoke<void>("revoke_device", { id }),
+  hideDevice: (id: string) => invoke<void>("hide_device", { id }),
+  unhideDevice: (id: string) => invoke<void>("unhide_device", { id }),
   inviteStart: () => invoke<InviteInfo>("invite_start"),
   inviteCancel: () => invoke<void>("invite_cancel"),
-  inviteRespond: (requestId: number, approve: boolean) => invoke<void>("invite_respond", { requestId, approve }),
+  inviteRespond: (requestId: number, approve: boolean, password?: string) => invoke<void>("invite_respond", { requestId, approve, password: password ?? null }),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
   syncNow: () => invoke<number>("sync_now"),
   addPeer: (addr: string) => invoke<void>("add_peer", { addr }),
@@ -626,9 +653,9 @@ export const api = {
   discardFileSelection: (selection: string) => invoke<void>("discard_file_selection", { selection }),
   importFile: (selection: string, password: string | null, keyfile: string | null) =>
     invoke<ImportReport>("import_file", { selection, password, keyfile }),
-  exportBackup: (selection: string, password: string) => invoke<void>("export_backup", { selection, password }),
+  exportBackup: (selection: string, vaultPassword: string, password: string) => invoke<void>("export_backup", { selection, vaultPassword, password }),
   /** Resolves to how many passkeys the plain file leaves out (only the encrypted backup carries them). */
-  exportJson: (selection: string) => invoke<number>("export_json", { selection }),
+  exportJson: (selection: string, vaultPassword: string) => invoke<number>("export_json", { selection, vaultPassword }),
 
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
@@ -650,6 +677,7 @@ export const api = {
   /** False when the request had already ended, so the answer reached no one. */
   brokerRespond: (requestId: number, approve: boolean) => invoke<boolean>("broker_respond", { requestId, approve }),
   brokerUnlockWaiting: () => invoke<UnlockWaiting>("broker_unlock_waiting"),
+  brokerUnlockCancel: () => invoke<void>("broker_unlock_cancel"),
   /** Opens the pairing window for two minutes (kind null: any client). Needs an unlocked vault. */
   brokerPairingOpen: (kind: ClientKind | null) => invoke<PairingWindow>("broker_pairing_open", { kind }),
   brokerPairingClose: () => invoke<void>("broker_pairing_close"),

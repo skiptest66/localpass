@@ -10,10 +10,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::Result;
 use crate::clock::OpTime;
 use crate::hlc::{Hlc, MAX_FUTURE_DRIFT_MS};
 use crate::ids::{DeviceId, FolderId, ItemId, OpRef};
 use crate::model::{DataOp, FieldValue, RecoveryRecord, RejoinRecord, keys};
+use crate::sealed::{KeysOpen, MemSealer, Revealed, StoredValue, should_seal};
 
 /// Total order for LWW: the op time's order key (HLC in format 1, Lamport counter in format 2;
 /// never format 2's wall time), then author and seq as tie-breakers.
@@ -63,11 +65,16 @@ impl PartialOrd for Stamp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct FieldEntry {
     pub stamp: Stamp,
-    pub value: FieldValue,
+    value: StoredValue,
     pub base: Option<OpRef>,
+}
+
+/// Whether two entries hold the same value, compared by tag without opening.
+pub fn same_value(a: &FieldEntry, b: &FieldEntry) -> bool {
+    MemSealer::same(&a.value, &b.value)
 }
 
 #[derive(Clone, Debug)]
@@ -93,9 +100,35 @@ impl ItemState {
         self.fields.get(key).and_then(|v| v.last())
     }
 
-    /// Current value of a field; `None` if never set or cleared.
+    /// The stored current value; `None` if never set or cleared.
+    fn current(&self, key: &str) -> Option<&StoredValue> {
+        self.winner(key)
+            .map(|e| &e.value)
+            .filter(|v| !matches!(v, StoredValue::Plain(FieldValue::Null)))
+    }
+
+    /// Current value of a field that is stored plain; `None` if never set or cleared. Sealed
+    /// keys are read with [`VaultState::reveal`] instead.
     pub fn get(&self, key: &str) -> Option<&FieldValue> {
-        self.winner(key).map(|e| &e.value).filter(|v| !v.is_null())
+        debug_assert!(!should_seal(key), "{key} is sealed: use VaultState::reveal");
+        match self.current(key)? {
+            StoredValue::Plain(v) => Some(v),
+            StoredValue::Sealed(_) => None,
+        }
+    }
+
+    /// Whether a field has a current value this version understands; never opens it.
+    pub fn has(&self, key: &str) -> bool {
+        self.current(key)
+            .is_some_and(|v| !matches!(v, StoredValue::Plain(FieldValue::Unknown)))
+    }
+
+    /// Last 4 characters of the card number, shown without opening it.
+    pub fn card_last4(&self) -> Option<&str> {
+        match self.current(keys::CARD_NUMBER)? {
+            StoredValue::Sealed(s) => s.hint().filter(|h| !h.is_empty()),
+            StoredValue::Plain(_) => None,
+        }
     }
 
     pub fn text(&self, key: &str) -> Option<&str> {
@@ -131,7 +164,7 @@ impl ItemState {
         };
         entries[..entries.len() - 1]
             .iter()
-            .filter(|e| e.base == winner.base && e.value != winner.value)
+            .filter(|e| e.base == winner.base && !same_value(e, winner))
             .collect()
     }
 
@@ -146,7 +179,9 @@ impl ItemState {
     fn wipe(&mut self) {
         for entries in self.fields.values_mut() {
             for e in entries.iter_mut() {
-                e.value.wipe();
+                if let StoredValue::Plain(v) = &mut e.value {
+                    v.wipe();
+                }
             }
         }
     }
@@ -180,7 +215,7 @@ pub struct RejoinEntry {
     pub record: RejoinRecord,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct VaultState {
     pub items: BTreeMap<ItemId, ItemState>,
     pub folders: BTreeMap<FolderId, FolderEntry>,
@@ -197,25 +232,107 @@ pub struct VaultState {
     /// Rejoin records ([`DataOp::DeviceRejoined`], format 2 only), by the op that carried them.
     /// Unverified here (the reader checks the signature); display only, never membership.
     pub rejoins: BTreeMap<OpRef, RejoinEntry>,
+    sealer: MemSealer,
+    /// Makes sealing the next secret field fail once.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fail_next_seal: bool,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Default for VaultState {
+    fn default() -> Self {
+        // Fails only if the OS cannot give random bytes or protect the keys; nothing safe can
+        // run without either.
+        Self::new().expect("sealing keys")
+    }
 }
 
 impl VaultState {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            items: BTreeMap::new(),
+            folders: BTreeMap::new(),
+            devices: BTreeMap::new(),
+            purged: BTreeMap::new(),
+            out_of_range: BTreeSet::new(),
+            recoveries: BTreeMap::new(),
+            rejoins: BTreeMap::new(),
+            sealer: MemSealer::new()?,
+            #[cfg(any(test, feature = "test-utils"))]
+            fail_next_seal: false,
+        })
+    }
+
+    /// Opens the sealing keys once for a batch of reads or [`Self::apply`] calls. Everything
+    /// works without it too, at the cost of opening the keys for each secret value.
+    pub fn open_keys(&self) -> Result<KeysOpen> {
+        self.sealer.open_keys()
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn keys_are_open(&self) -> bool {
+        self.sealer.keys_are_open()
+    }
+
+    /// The current value of `key`, opened; `None` if never set or cleared.
+    pub fn reveal(&self, item: &ItemState, key: &str) -> Result<Option<Revealed>> {
+        item.current(key)
+            .map(|v| self.sealer.open(&item.id, key, v))
+            .transpose()
+    }
+
+    /// One entry of `key` (current, history or conflict), opened.
+    pub fn open_entry(&self, item: &ItemState, key: &str, entry: &FieldEntry) -> Result<Revealed> {
+        self.sealer.open(&item.id, key, &entry.value)
+    }
+
+    /// Whether the current value of `key` equals `candidate`.
+    pub fn value_is(&self, item: &ItemState, key: &str, candidate: &FieldValue) -> Result<bool> {
+        Ok(match item.current(key) {
+            None => false,
+            Some(StoredValue::Plain(v)) => v == candidate,
+            Some(StoredValue::Sealed(s)) => s.tag_matches(&self.sealer.tag_of(key, candidate)?),
+        })
+    }
+
+    /// A per-unlock tag of the current value of `key`: equal tags mean equal values, without
+    /// opening them. `None` if never set or cleared.
+    pub fn tag(&self, item: &ItemState, key: &str) -> Result<Option<[u8; 16]>> {
+        item.current(key)
+            .map(|v| self.sealer.stored_tag(key, v))
+            .transpose()
+    }
+
+    /// The tag `value` would get under `key` in this state, to compare a candidate with
+    /// [`Self::tag`] without opening the stored value.
+    pub fn tag_of(&self, key: &str, value: &FieldValue) -> Result<[u8; 16]> {
+        self.sealer.tag_of(key, value)
+    }
+
     /// Applies one op. Idempotent and order-independent.
-    pub fn apply<T: Copy + Into<OpTime>>(&mut self, author: DeviceId, seq: u64, op: &DataOp<T>) {
+    ///
+    /// Fails only if sealing a secret fails (the OS random number generator, or opening the
+    /// protected sealing keys); the op is then half applied, and applying it again finishes it.
+    pub fn apply<T: Copy + Into<OpTime>>(
+        &mut self,
+        author: DeviceId,
+        seq: u64,
+        op: &DataOp<T>,
+    ) -> Result<()> {
         let Some(time) = op.time().map(Into::into) else {
-            return;
+            return Ok(());
         };
         if let OpTime::Logical(l) = time
             && !l.in_range()
         {
             self.out_of_range.insert(OpRef { author, seq });
-            return;
+            return Ok(());
         }
         let stamp = Stamp { time, author, seq };
         match op {
             DataOp::ItemSet { item, fields, .. } => {
                 if self.purged.contains_key(item) {
-                    return;
+                    return Ok(());
                 }
                 let state = self
                     .items
@@ -226,11 +343,16 @@ impl VaultState {
                 for f in fields {
                     let entries = state.fields.entry(f.key.clone()).or_default();
                     if let Err(pos) = entries.binary_search_by(|e| e.stamp.cmp(&stamp)) {
+                        #[cfg(any(test, feature = "test-utils"))]
+                        if should_seal(&f.key) && std::mem::take(&mut self.fail_next_seal) {
+                            return Err(crate::CoreError::Rng);
+                        }
+                        let value = self.sealer.store(item, &f.key, &f.value)?;
                         entries.insert(
                             pos,
                             FieldEntry {
                                 stamp,
-                                value: f.value.clone(),
+                                value,
                                 base: f.base,
                             },
                         );
@@ -299,6 +421,7 @@ impl VaultState {
             }
             DataOp::Unknown => {}
         }
+        Ok(())
     }
 
     fn stamps(&self) -> impl Iterator<Item = &Stamp> {
@@ -422,21 +545,110 @@ mod tests {
         }
     }
 
+    /// Every sealed class, each with a history entry and a concurrent conflict: none of the
+    /// values may show in the state's `Debug` output. That shows only that the state's own fields
+    /// hold no plaintext; it says nothing about copies elsewhere in memory.
     #[test]
-    fn last_writer_wins_and_history_is_kept() {
+    fn sealed_values_never_appear_in_the_state() {
+        use crate::model::CustomField;
         let item = ItemId::random().unwrap();
         let mut s = VaultState::default();
-        s.apply(dev(1), 1, &set(item, 10, keys::PASSWORD, "one", None));
+        let custom = |tag: &str, hidden| {
+            FieldValue::Custom(CustomField {
+                label: format!("CANARY-label-{tag}"),
+                value: format!("CANARY-value-{tag}"),
+                hidden,
+            })
+        };
+        let keys_and_values = |n: u32| -> Vec<(&'static str, FieldValue)> {
+            let t = |k: &str| FieldValue::Text(format!("CANARY-{k}-{n}"));
+            vec![
+                (keys::PASSWORD, t("password")),
+                (keys::TOTP, t("totp")),
+                (keys::CARD_NUMBER, t("card-number")),
+                (keys::CARD_CVV, t("card-cvv")),
+                (keys::PASSKEY_PRIVATE_KEY, t("passkey")),
+                ("file.key", t("file-key")),
+                (keys::NOTES, t("notes")),
+                ("custom.hidden", custom(&format!("h{n}"), true)),
+                ("custom.visible", custom(&format!("v{n}"), false)),
+            ]
+        };
+        let put = |s: &mut VaultState, author: u8, seq: u64, wall: u64, n: u32, base| {
+            let fields = keys_and_values(n)
+                .into_iter()
+                .map(|(key, value)| FieldSet {
+                    key: key.into(),
+                    value,
+                    base,
+                })
+                .chain([FieldSet {
+                    key: keys::TITLE.into(),
+                    value: FieldValue::Text("TITLE-VISIBLE".into()),
+                    base: None,
+                }])
+                .collect();
+            let hlc = Hlc {
+                wall_ms: wall,
+                counter: 0,
+            };
+            s.apply(dev(author), seq, &DataOp::ItemSet { item, hlc, fields })
+                .unwrap();
+        };
+        put(&mut s, 1, 1, 10, 1, None);
         let base = Some(OpRef {
             author: dev(1),
             seq: 1,
         });
-        s.apply(dev(2), 1, &set(item, 20, keys::PASSWORD, "two", base));
+        put(&mut s, 2, 1, 20, 2, base);
+        put(&mut s, 3, 1, 21, 3, base);
+        let state = &s.items[&item];
+        assert_eq!(state.history(keys::PASSWORD).count(), 2);
+        assert_eq!(state.conflicts(keys::PASSWORD).len(), 1);
+        assert_eq!(state.conflicts("custom.hidden").len(), 1);
+        let dump = format!("{s:?}");
+        assert!(dump.contains("TITLE-VISIBLE"), "Debug must print the state");
+        assert!(!dump.contains("CANARY"), "{dump}");
+        // Opening still gives the values back.
+        let pw = s.reveal(state, keys::PASSWORD).unwrap().unwrap();
+        assert_eq!(pw.as_text(), Some("CANARY-password-3"));
+    }
+
+    #[test]
+    fn has_is_false_for_a_value_from_a_newer_version() {
+        let item = ItemId::random().unwrap();
+        let mut s = VaultState::default();
+        let mut op = set(item, 10, keys::PASSWORD, "pw", None);
+        if let DataOp::ItemSet { fields, .. } = &mut op {
+            fields[0].value = FieldValue::Unknown;
+        }
+        s.apply(dev(1), 1, &op).unwrap();
+        assert!(!s.items[&item].has(keys::PASSWORD));
+        s.apply(dev(1), 2, &set(item, 20, keys::PASSWORD, "pw", None))
+            .unwrap();
+        assert!(s.items[&item].has(keys::PASSWORD));
+    }
+
+    #[test]
+    fn last_writer_wins_and_history_is_kept() {
+        let item = ItemId::random().unwrap();
+        let mut s = VaultState::default();
+        s.apply(dev(1), 1, &set(item, 10, keys::PASSWORD, "one", None))
+            .unwrap();
+        let base = Some(OpRef {
+            author: dev(1),
+            seq: 1,
+        });
+        s.apply(dev(2), 1, &set(item, 20, keys::PASSWORD, "two", base))
+            .unwrap();
         let it = &s.items[&item];
-        assert_eq!(it.text(keys::PASSWORD), Some("two"));
+        assert_eq!(
+            *s.reveal(it, keys::PASSWORD).unwrap().unwrap(),
+            FieldValue::Text("two".into())
+        );
         let hist: Vec<_> = it
             .history(keys::PASSWORD)
-            .map(|e| e.value.clone())
+            .map(|e| (*s.open_entry(it, keys::PASSWORD, e).unwrap()).clone())
             .collect();
         assert_eq!(hist, vec![FieldValue::Text("one".into())]);
         assert!(it.conflicts(keys::PASSWORD).is_empty());
@@ -446,19 +658,65 @@ mod tests {
     fn concurrent_edits_are_flagged_as_conflicts() {
         let item = ItemId::random().unwrap();
         let mut s = VaultState::default();
-        s.apply(dev(1), 1, &set(item, 10, keys::PASSWORD, "orig", None));
+        s.apply(dev(1), 1, &set(item, 10, keys::PASSWORD, "orig", None))
+            .unwrap();
         let base = Some(OpRef {
             author: dev(1),
             seq: 1,
         });
-        s.apply(dev(2), 1, &set(item, 20, keys::PASSWORD, "home", base));
-        s.apply(dev(3), 1, &set(item, 21, keys::PASSWORD, "work", base));
+        s.apply(dev(2), 1, &set(item, 20, keys::PASSWORD, "home", base))
+            .unwrap();
+        s.apply(dev(3), 1, &set(item, 21, keys::PASSWORD, "work", base))
+            .unwrap();
         let it = &s.items[&item];
-        assert_eq!(it.text(keys::PASSWORD), Some("work"));
+        assert_eq!(
+            *s.reveal(it, keys::PASSWORD).unwrap().unwrap(),
+            FieldValue::Text("work".into())
+        );
         let c = it.conflicts(keys::PASSWORD);
         assert_eq!(c.len(), 1);
-        assert_eq!(c[0].value, FieldValue::Text("home".into()));
+        assert_eq!(
+            *s.open_entry(it, keys::PASSWORD, c[0]).unwrap(),
+            FieldValue::Text("home".into())
+        );
         assert_eq!(it.conflicted_fields(), vec![keys::PASSWORD]);
+    }
+
+    #[test]
+    fn accessors_read_values_without_exposing_them() {
+        let item = ItemId::random().unwrap();
+        let mut s = VaultState::new().unwrap();
+        s.apply(dev(1), 1, &set(item, 10, keys::PASSWORD, "one", None))
+            .unwrap();
+        s.apply(dev(1), 2, &set(item, 20, keys::PASSWORD, "two", None))
+            .unwrap();
+        s.apply(
+            dev(1),
+            3,
+            &set(item, 30, keys::CARD_NUMBER, "4111111111111234", None),
+        )
+        .unwrap();
+        s.apply(dev(1), 4, &set(item, 40, keys::NOTES, "gone", None))
+            .unwrap();
+        let mut clear = set(item, 50, keys::NOTES, "", None);
+        if let DataOp::ItemSet { fields, .. } = &mut clear {
+            fields[0].value = FieldValue::Null;
+        }
+        s.apply(dev(1), 5, &clear).unwrap();
+        let it = &s.items[&item];
+        let pw = |v: &str| FieldValue::Text(v.into());
+
+        assert!(it.has(keys::PASSWORD) && !it.has(keys::NOTES) && !it.has(keys::TOTP));
+        assert_eq!(*s.reveal(it, keys::PASSWORD).unwrap().unwrap(), pw("two"));
+        assert!(s.reveal(it, keys::NOTES).unwrap().is_none());
+        assert!(s.reveal(it, keys::TOTP).unwrap().is_none());
+        assert!(s.value_is(it, keys::PASSWORD, &pw("two")).unwrap());
+        assert!(!s.value_is(it, keys::PASSWORD, &pw("one")).unwrap());
+        assert!(!s.value_is(it, keys::TOTP, &pw("two")).unwrap());
+        assert_eq!(it.card_last4(), Some("1234"));
+        let old = it.history(keys::PASSWORD).next().unwrap();
+        assert_eq!(*s.open_entry(it, keys::PASSWORD, old).unwrap(), pw("one"));
+        assert!(!same_value(old, it.winner(keys::PASSWORD).unwrap()));
     }
 
     #[test]
@@ -473,11 +731,11 @@ mod tests {
             },
         };
         let mut a = VaultState::default();
-        a.apply(dev(1), 1, &edit);
-        a.apply(dev(2), 1, &purge);
+        a.apply(dev(1), 1, &edit).unwrap();
+        a.apply(dev(2), 1, &purge).unwrap();
         let mut b = VaultState::default();
-        b.apply(dev(2), 1, &purge);
-        b.apply(dev(1), 1, &edit);
+        b.apply(dev(2), 1, &purge).unwrap();
+        b.apply(dev(1), 1, &edit).unwrap();
         assert!(a.items.is_empty() && b.items.is_empty());
     }
 
@@ -501,8 +759,8 @@ mod tests {
             },
             name: Some("Work".into()),
         };
-        s.apply(dev(1), 2, &del);
-        s.apply(dev(1), 1, &ren);
+        s.apply(dev(1), 2, &del).unwrap();
+        s.apply(dev(1), 1, &ren).unwrap();
         assert_eq!(s.folder_name(&f), None);
     }
 
@@ -546,7 +804,9 @@ mod tests {
                     .map(|(k, v)| {
                         (
                             k.clone(),
-                            v.iter().map(|e| (e.stamp, e.value.clone())).collect(),
+                            v.iter()
+                                .map(|e| (e.stamp, (*s.open_entry(it, k, e).unwrap()).clone()))
+                                .collect(),
                         )
                     })
                     .collect();
@@ -570,7 +830,7 @@ mod tests {
             }).collect();
 
             let mut forward = VaultState::default();
-            for (a, s, op) in &numbered { forward.apply(*a, *s, op); }
+            for (a, s, op) in &numbered { forward.apply(*a, *s, op).unwrap(); }
 
             let mut shuffled = numbered.clone();
             let mut x = seed | 1;
@@ -579,9 +839,9 @@ mod tests {
                 shuffled.swap(i, (x % (i as u64 + 1)) as usize);
             }
             let mut other = VaultState::default();
-            for (a, s, op) in &shuffled { other.apply(*a, *s, op); }
+            for (a, s, op) in &shuffled { other.apply(*a, *s, op).unwrap(); }
             // Applying everything twice changes nothing.
-            for (a, s, op) in &shuffled { other.apply(*a, *s, op); }
+            for (a, s, op) in &shuffled { other.apply(*a, *s, op).unwrap(); }
 
             prop_assert_eq!(snapshot(&forward), snapshot(&other));
         }

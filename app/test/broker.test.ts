@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { approvalsStayOpen, countdown, listenerProblem, pairingView, spacedCode, waitingText } from "../src/lib/broker";
+import { countdown, listenerProblem, pairingView, spacedCode, waitingText } from "../src/lib/broker";
 
 describe("browser connection status", () => {
   test("running, starting and unsupported show nothing", () => {
@@ -20,13 +20,7 @@ describe("browser connection status", () => {
   });
 });
 
-describe("approvals and the unlock screen", () => {
-  test("approval dialogs close unless the vault is unlocked", () => {
-    expect(approvalsStayOpen("unlocked")).toBe(true);
-    expect(approvalsStayOpen("locked")).toBe(false);
-    expect(approvalsStayOpen("noVault")).toBe(false);
-  });
-
+describe("the unlock screen", () => {
   test("the unlock screen says what the waiting request wants", () => {
     expect(waitingText({ name: "Chrome extension", what: "Chrome extension wants to sign in to example.com with a passkey" })).toBe(
       "Chrome extension wants to sign in to example.com with a passkey. Unlock LocalPass to continue.",

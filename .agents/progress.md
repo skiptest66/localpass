@@ -1,60 +1,120 @@
-# Progress
-Goal: LocalPass builds, passes its checks, runs and installs on this CachyOS machine (Arch, KDE Plasma 6 / Wayland).
-Main browser: **Brave Origin** (`brave-origin-bin`, /usr/bin/brave-origin, profile ~/.config/BraveSoftware/Brave-Origin); Firefox must keep working.
-Plan: docs/plans/2026-12-13-cachyos-linux.md (approved 2026-12-13, plus a "Changes" section for Brave Origin; indexed in docs/plans/README.md)
+# Progress (updated 2026-12-25)
+Goal: finish and release 0.4.1 from branch `0.4.1` (draft PR #9).
+Plan: docs/plans/2026-12-25-finish-and-release-0-4-1.md (approved 2026-12-25; read its "Changes" section too)
+Done: Tasks 0-4 (2026-12-25), committed, not pushed yet:
+- Task 1 (a6a7162) and Task 4: the Windows Hello dialog comes back in front after a wrong PIN, and an unanswered quick
+  unlock dialog is closed when it no longer applies. Checked with the owner and on the real app, see "Results of Tasks 1-4".
+- Task 2 (9aa2fc8): the change-password and backup dialogs say what a new password needs.
+- Task 3 (ad27eb8): Android checked on the emulator, with the new `extension/e2e/android-unlock-policy.ts`.
+In progress: Task 5. Docs and the text of PR #9 are written.
+  Full check (`scripts/verify`, `cargo test -p lp-broker`, app build and tests): passed 2026-12-25 (lp-broker 150, app 57).
+Next steps (look at PR #9 and the Releases page first: this file is one step behind while Task 6 runs):
+1. Task 5: commit, push `0.4.1`, update the title and text of PR #9, wait for its four CI jobs to be green.
+2. Task 6: merge PR #9, delete the old v0.4.1 tag (1a715f8, never published), run `bun scripts/release.ts 0.4.1`, push the new
+   tag. The owner approved deleting the old tag in the session goal of 2026-12-25.
+3. Task 7: check the draft release. The owner presses **Publish**.
+Waiting on: nothing now; the owner's Publish at the end.
+Optional, owner to decide, not in the plan: the approval dialog closes when the invite expires under it (sealed plan, last section).
+Verify: scripts/verify && cargo test -p lp-broker && (cd app && bun run build && bun test)
 
-Done (2026-12-13), all checked by the main session:
-- bun install in extension/ and tools/passkey-verify/.
-- scripts/verify passes (it now builds lp-broker examples before cargo test).
-- Real-keyring test passes against KDE ksecretd.
-- Headless Firefox 161 e2e: all checks passed.
-- Brave Origin: new `BROWSERS` entry "Brave Origin" (`BraveSoftware/Brave-Origin`) in app/src-tauri/src/native_messaging/linux.rs;
-  `BROWSER=brave-origin` in extension/e2e/harness.ts; CLAUDE.md BROWSER lists. Headless `e2e/run.ts` (85 ok) and `e2e/passkeys.ts`
-  (33 ok) pass against Brave Origin 158 (Chrome 158).
-  Brave Origin facts: it reads user native-messaging hosts ONLY from `$XDG_CONFIG_HOME/BraveSoftware/Brave-Origin/NativeMessagingHosts`
-  (not `<--user-data-dir>/NativeMessagingHosts`; the harness now writes both, inside its throwaway HOME); it spells the action
-  shortcut "Shift+Alt+L" (run.ts accepts both); a fresh profile opens `chrome://brave-origin-startup/` (a dialog, no browser
-  window, so the extension sees no windows: "No current window"); harness.ts launches it with `--skip-origin-startup-dialog`.
-  Headed run.ts (LP_CHROME_HEADED=1) still fails at the first panel click: known, a harness-launched window gets no focus
-  and puppeteer's rAF polling stalls; panel tests are headless-only by design.
-- Dev app (`LOCALPASS_PROFILE=dev bun run tauri dev`) starts on native Wayland under KDE; the tray item is registered on
-  org.kde.StatusNotifierWatcher (status Active, menu: Open LocalPass, Lock, Sync now, Quit LocalPass); KWin shows the window
-  "LocalPass" 1100x768. (Checked over D-Bus and a read-only KWin script, not by eye.)
-- packaging/arch/PKGBUILD (from tag v0.4.0 on GitHub + signed XPI). Built:
-  /tmp/claude-1000/s/358905814259/scratchpad/pkg/localpass-0.4.0-1-x86_64.pkg.tar.zst (~32 min cold; ldd clean).
-  NOTE: it builds v0.4.0, which does NOT know Brave Origin. Settings → Browser extension from that package will not
-  register with Brave Origin until the change is in the source the PKGBUILD builds.
-- `!lto` in the PKGBUILD is reasoned, not tested both ways (AGENTS.md states it as fact).
+Results of Tasks 1-4 (2026-12-25, Windows 11, throwaway profile, removed afterwards with its Hello key):
+- After a wrong PIN Windows opens a new dialog window (new handle, new CredentialUIBroker process). The owner entered a wrong PIN
+  while turning Hello on; each new window was in front within about 0.15 s, without a click. Not tried at unlock, which uses the
+  same watcher (`Watch` in `hello.rs`).
+- An unanswered dialog is gone after a posted WTS_SESSION_LOCK, a master-password unlock, "Lock and require password" and
+  quitting (window closed with close-to-tray off; the tray's Quit was not clicked, it ends in the same exit event). A second quick
+  unlock replaces the first one's dialog. Windows' `Cancel()` alone never closed it (5 of 5): LocalPass closes it 400 ms later.
+- Known, left alone: a browser that disconnects during its quick unlock does not cancel that dialog (`verify_user` does). On quit
+  only the quick unlock's dialog is closed, not one of a passkey check or of turning Hello on.
+- Task 2: screenshots of both dialogs with a 5-character password.
+- Android, audit APK from 9aa2fc8 on `lp_api37`: `android.ts` 25 ok, `android-save.ts` 17, `android-setup.ts` 18,
+  `android-unlock-policy.ts` 12, all 0 FAIL; Kotlin unit tests 62, 0 failures. `android.ts` and `android-save.ts` failed once each
+  on the freshly started emulator (the app's web view never answered after the first install; Chrome's one-time "Chrome
+  notifications" screen covered its menu) and passed in full on the rerun. The open harness issue "Empty provider cleanup"
+  (`docs/handoff-phase9.md`) hid the first error.
+- `e2e/app.ts`, `app-recovery.ts`, `app-pairing.ts`: 92 ok, 0 FAIL. Extension tests 523, app tests 57, `cargo test -p localpass` 78.
+- Not tested in 0.4.1: a real phone (its fingerprint sensor, or an SELinux policy that hides the boot id); on Windows a real
+  sleep, a sign-out without a reboot, and Fast Startup.
 
-- 2026-12-17 assisted Brave Origin run by the user (profile audit, LOCALPASS_RAISE none = "remap"). prompts.log
-  (~/.local/share/app.localpass/profiles/audit/prompts.log, 16:17-16:23 UTC): pairing x2 approved; verify x3 verified (window
-  open, hidden, open); unlock x3 unlocked (hidden, open, open). Every prompt: focus=true within 15-125 ms; a hidden window was
-  hidden again afterwards (restore=Hide), an open one left alone. So prompt_window.rs needs no KWin change. The terminal
-  summary of assisted.ts was not saved (it only prints).
-
-Open questions for the user (asked 2026-12-13, not answered yet):
-1. Commit this work on a new branch? (nothing committed so far)
-2. Package: keep from-source PKGBUILD, add a quick `-bin` one from the release RPM (its libs all exist here), or both?
-   And how should the package get the Brave Origin fix: a new release tag, or a PKGBUILD variant that builds the local checkout?
-
-User's manual checks (needs a person):
-1. Dev app by eye: window, create/unlock vault (use profile dev), tray menu Open/Quit, close-to-tray.
-2. `cd extension && bun run build --e2e && BROWSER=brave-origin bun run e2e/assisted.ts` with the dev app: compare the pairing
-   code, approve, "Confirm it is you", panel Unlock with the window hidden/open. Watch whether prompts reach the front under
-   KWin (prompt_window.rs uses "remap", tuned on GNOME). Fix only if not.
-3. Install: `sudo pacman -U <pkg>`; start from the KDE menu; Settings → Browser extension; Brave Origin: brave://extensions,
-   Developer mode, Load unpacked /usr/lib/localpass/extension; pair from the popup. (Brave Origin registration needs the fix, see above.)
-4. Phone pairing/sync over the real LAN.
-
-Running: nothing. The dev app (profile dev) created a vault at 15:31 UTC, started sync on port 47821, then exited cleanly
-(probably the user's Quit). Ask the user how the window and tray looked. Restart it with `cd app && LOCALPASS_PROFILE=dev bun run tauri dev`.
-Verify: scripts/verify
-
-## 2026-12-17
-- Branch `cachyos-brave-origin` (not pushed): Brave Origin, e2e harness, PKGBUILD, verify script, notes; then the release
-  workflow's `arch` job (see the plan's "Changes" 2026-12-17). The PKGBUILD now builds this repo's committed HEAD; the XPI is optional.
-- Local package from 0a701f2: /tmp/claude-1000/s/358905814259/scratchpad/pkg-local/localpass-0.4.0-2-x86_64.pkg.tar.zst
-  (ldd clean, contains Brave-Origin, signed XPI d101abb5...). User installs it with `sudo pacman -U`.
-- Not yet run on GitHub: the `arch` job (setup-bun, checkout, download-artifact inside the Arch container). The first tag push will tell.
-- Local makepkg keeps a bare mirror in packaging/arch/localpass/ (git-ignored); delete it after switching branches.
-Open: push the branch / open a PR / release v0.4.1 (user decides).
+Earlier: secret fields sealed in RAM (docs/plans/2026-12-21-sealed-secret-fields.md, done; its "Changes" sections have the details):
+- Tasks 0-7 committed as 88eeb2a (pushed, like a5381b4). Secret fields, notes, custom
+  fields and their history are sealed in RAM; every reader goes through the `VaultState` accessors.
+- 2026-12-24: independent review of Tasks 6-7: no critical or high; 1 medium and 4 low findings fixed. The fixes are
+  committed as a67c5db. What was fixed and what was left as is: plan, "Changes (2026-12-24)".
+- 2026-12-25: Task 8 (Windows `ProtectedKey32` for the sealer keys, one unwrap per batch) done, checked by the main
+  session, committed on top of a67c5db. Details and differences: plan, "Changes (2026-12-25)".
+- 2026-12-25: Task 9 (`Unlocked.vk` wrapped) and the fixes from the independent review of Tasks 8-9 (nothing critical or
+  high) done, checked by the main session, committed on top of a0e8542.
+- 2026-12-25: Task 10 (no plaintext in an open recovery preview or survivor review, KEK protected, `ItemView` wiped) done,
+  checked by the main session, committed as e0c4d04. It keeps no copies instead of sealed ones: plan, "Changes (2026-12-25, Task 10)".
+- 2026-12-25: Task 11 (copies on the broker, helper and UI paths wiped) done, checked by the main session, committed
+  as cd7ae1f. Differences and what stays: plan, "Changes (2026-12-25, Task 11)".
+- 2026-12-25: Task 12 (release builds keep memory out of crash dumps) done, checked by the main session, committed as
+  7a0d293. Linux uses `coredump_filter`, not the prctl: plan, "Changes (2026-12-25, Task 12)".
+- 2026-12-25: Task 13 (the web view reloads once on every lock) done, checked by the main session,
+  committed on top of 7a0d293. Details: plan, "Changes (2026-12-25, Task 13)".
+- Checks after the last code change (Task 13, by the main session): `app/` `bun run build` and `bun test` (57), extension
+  type-check and tests (523), `e2e/app-recovery.ts` and `e2e/app-pairing.ts` pass. No Rust change since the main
+  session's `scripts/verify` of Task 12 (751 Rust tests, 6 ignored), so the Rust tests were not re-run then.
+- Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): about 200 ms plain, 1.0 s
+  sealed on a loaded machine; 170-178 and 920-946 ms on a quieter one. Compare builds only in alternating runs: low
+  memory (WSL) once tripled the numbers.
+- 2026-12-25: Task 14: README "Security notes and limits" has two new bullets (memory while unlocked, crash dumps), checked
+  against the code by the main session, committed on top of ff3c024. The follow-up issue, created after the owner's OK:
+  https://github.com/skiptest66/localpass/issues/10 (protect the in-RAM keys on Linux and Android).
+- 2026-12-25: independent review of Tasks 10-14 and a0f1265: nothing critical, high or medium. README points fixed. Two
+  of three low pairing findings fixed too (an attempt ends when its invite is cancelled or replaced, or sync stops): plan, "Changes (2026-12-25, Task 14 and the review of Tasks 10-14)".
+Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
+  alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
+Autostart: the first `e2e/app-recovery.ts` run on 2026-12-25 removed the installed app's Run key entry; the owner turned it on again.
+  Fixed 2026-12-25 (committed on top of 272515d): an instance with `LOCALPASS_PROFILE` never touches autostart,
+  so the e2e scripts are safe with autostart on. Checked by the main session: fmt, clippy, `cargo test -p localpass`
+  (72), extension tests (523), both app e2e scripts.
+Do not commit `audit/localpass-phase9-windows/` or its zip (transfer copy from 2026-11-19).
+Results of the Windows session (2026-12-25, Windows 11, at 05086ff, debug build, throwaway profiles; the installed 0.4.0 and its
+vault were not used, the Chrome and Edge keys were put back):
+- #2: Cancel, Esc and the window's X end a waiting browser unlock (real app, headless Chrome); vault stays locked, a later unlock
+  fills nothing.
+- #6: approving a device: wrong password, cancel or lock adds none, the right one does. Owner: a wrong password at enrolment starts no
+  Hello; cancelled exports wrote no file (JSON and backup), the right password did.
+- #4: "Lock and require password", in-memory mode, "after OS lock" across app restarts, turning them off needs the password, a
+  browser's Unlock gets the password form and no Hello. Real Win+L with the setting on: password only. Setting off, and sleep:
+  checked by posting Windows' own messages (WTS_SESSION_LOCK, PBT_APMSUSPEND) to the test app, not with a real lock or sleep.
+- `e2e/app.ts`, `app-pairing.ts`, `app-recovery.ts` pass.
+- #4 reboot (real): Hello refused with the reason "boot", allowed again after the password. A sign-out without a reboot was not
+  tested. Fast Startup cannot run on this PC (hibernation is off). The test vault and its Hello key were removed.
+Gotcha for e2e: a paired browser's helper starts LocalPass by itself when it is not running, so close the test browser before
+  stopping a test app, or a second copy shares the profile.
+Results of the Linux session (2026-12-25, CachyOS, at dbffa9d; built in `target/linux-checks`, because the owner's running app
+and Brave Origin use `target/debug/localpass`):
+- Core dump of a small C program: heap marker found once with the default filter, 0 times with filter 0.
+- `scripts/verify`, app build and tests pass (Rust 630, extension 518, app 48), after the test fixes below.
+- Lock and auto-lock (1 min), window hidden and shown: one reload each, the unlock screen, window state kept.
+- Browser e2e with Brave Origin: `run.ts` 85 ok, `passkeys.ts` 33 ok.
+- Task 12: the release build, its WebKitNetworkProcess and WebKitWebProcess all show 00000000.
+- Owner, release build: "Scan QR on screen" works; no screenshot file was left.
+- Owner: Devices hide/unhide (release build); Cancel and Esc on a Brave Origin unlock (debug build, throwaway
+  browser profile): cancelled, vault locked, window hidden again, a later unlock fills nothing.
+- Test profiles, vaults and keyring entries were removed. `target/linux-checks` (8.6 GB) is kept for the next run.
+Rules from the owner:
+- Fixes go on `0.4.1`. Tag/release ONLY on request (for 0.4.1: given with the plan above). Firefox is unmaintained (decision 0001).
+- Agents: Opus at medium effort, at most two at once; main session briefs, checks, re-runs verify. Run coding agents
+  one at a time when they share the cargo workspace (parallel verifies see each other's half-done edits).
+Fixed 2026-12-25 (56a3bb0): the `snapshot_tests` flake (6 of 80 runs, three tests found 0 conflicts instead of 1). A
+  test race, not a product bug: background sync delivered the phone's edit before the laptop made its own. The tests now
+  stop the phone's sync between the two edits (`edit_password_on_both`). With a forced 1 s delay the old tests failed 21 of
+  24, the new ones 0 of 24; 150 normal runs passed, and `scripts/verify` passes.
+Fixed 2026-12-25 (lp-sync `service.rs`): an old pairing attempt that ended closed whatever invite was open, also a newer one, so
+  the new device was dropped (flaky `approving_a_join_needs_a_grant_for_that_request_in_that_session`: 23 of 1200 runs, 24 at a
+  time; 0 of 1200 after the fix). Invites now have an id; an attempt closes and counts wrong codes only for its own. Same for an
+  expired invite and the mDNS advertisement (that part has no test: mDNS is off in tests). `scripts/verify` passes.
+Fixed 2026-12-25 (test races in `crates/lp-engine/tests/scenario.rs`): `phone_home_work_story` failed 30 of 2604 runs (24 at a
+  time) because `stop_sync()` does not wait for a running session, and once because sync ran between the "concurrent" edits.
+  It and `format_2_devices_pair_edit_and_converge` now use `Engine::stop_sync_and_wait_for_tests` (behind `test-utils`): 0 of 3785
+  and 0 of 2600 runs failed, `scripts/verify` passes. In tests, use it whenever a device must really be offline.
+On the CachyOS laptop always build with `CARGO_TARGET_DIR=$PWD/target/linux-checks`: the owner's real app autostarts from
+  `target/debug/localpass`. Run the app there only with a test profile and its own `XDG_DATA_HOME`.
+Gotcha: copies of this repo that share a CARGO_TARGET_DIR also share test binaries: touch the sources before each build.
+Flake seen once (2026-12-25): one extension test of 523, name not recorded, while cargo was compiling beside it; six more
+  runs passed (three of them at the same time). Keep the whole output of `bun run test`, so the next one has a name.
+Gotcha: local makepkg keeps a mirror in packaging/arch/localpass/ (git-ignored); delete it after switching branches.

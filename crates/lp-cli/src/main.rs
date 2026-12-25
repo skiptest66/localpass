@@ -1,6 +1,7 @@
 //! `lp` — LocalPass from the command line. Useful as a headless sync peer and
 //! for testing sync between machines before the GUI is involved.
 
+use std::mem::take;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,8 @@ use clap::{Parser, Subcommand};
 use lp_core::passgen::PasswordOptions;
 use lp_engine::import_export::{read_import_file, read_import_keyfile};
 use lp_engine::{
-    Engine, EngineConfig, EngineEvent, FileSecretStore, ItemInput, ItemQuery, VaultStatus,
+    Engine, EngineConfig, EngineEvent, FileSecretStore, GrantPurpose, ItemInput, ItemQuery,
+    VaultStatus,
 };
 use lp_sync::discovery::{Discovery, DiscoveryEvent, SYNC_SERVICE};
 use lp_sync::netutil;
@@ -448,7 +450,7 @@ fn print_event(ev: &EngineEvent) {
     }
 }
 
-async fn wait_ctrl_c(engine: &Engine, until_paired: bool) -> Result<()> {
+async fn wait_ctrl_c(cli: &Cli, engine: &Engine, until_paired: bool) -> Result<()> {
     let mut rx = engine.subscribe();
     loop {
         tokio::select! {
@@ -468,7 +470,27 @@ async fn wait_ctrl_c(engine: &Engine, until_paired: bool) -> Result<()> {
                         line.trim().eq_ignore_ascii_case("y")
                     })
                     .await?;
-                    engine.invite_respond(req.request_id, answer)?;
+                    // Approving needs the master password again (issue #6).
+                    let grant = if answer {
+                        let id = req.request_id;
+                        let grant = tokio::task::block_in_place(|| {
+                            let pw = password(cli, "Master password: ")?;
+                            Ok::<_, anyhow::Error>(engine.confirm_password(&pw, GrantPurpose::ApproveJoin(id)))
+                        })?;
+                        match grant {
+                            Ok(g) => Some(g),
+                            Err(e) => {
+                                println!("{e}: request denied");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    // Fails when the request ended while the user was typing.
+                    if let Err(e) = engine.invite_respond(req.request_id, grant.is_some(), grant) {
+                        println!("{e}");
+                    }
                 }
                 Ok(ev) => {
                     print_event(&ev);
@@ -556,6 +578,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // `lp invite --yes` approves joins with no per-request password check (issue #6): the CLI has
+    // no quick unlock, so `invite` has just asked for the master password to unlock.
     let auto_approve = matches!(cli.cmd, Cmd::Invite { yes: true });
     let engine = open(&cli, auto_approve)?;
     match &cli.cmd {
@@ -672,25 +696,25 @@ async fn main() -> Result<()> {
         } => {
             unlock(&cli, &engine)?;
             let id = resolve_id(&engine, id)?;
-            let v = engine.get_item(&id)?;
+            let mut v = engine.get_item(&id)?;
             let pw = match (pw, generate) {
                 (Some(p), _) => p.clone(),
                 (None, true) => generated(20, true)?,
                 (None, false) => bail!("give --password or --generate"),
             };
             engine.save_item(&ItemInput {
-                id: Some(v.id),
-                kind: v.kind,
-                title: v.title,
-                username: v.username,
+                id: Some(take(&mut v.id)),
+                kind: take(&mut v.kind),
+                title: take(&mut v.title),
+                username: take(&mut v.username),
                 password: pw,
-                urls: v.urls,
-                notes: v.notes,
-                totp: v.totp,
-                folder: v.folder,
+                urls: take(&mut v.urls),
+                notes: take(&mut v.notes),
+                totp: take(&mut v.totp),
+                folder: take(&mut v.folder),
                 favorite: v.favorite,
-                card: v.card,
-                custom: v.custom,
+                card: take(&mut v.card),
+                custom: take(&mut v.custom),
             })?;
             println!("password updated");
             sync_briefly(&engine).await;
@@ -764,14 +788,14 @@ async fn main() -> Result<()> {
                 "Code expires in {} minutes. Ctrl+C to cancel.",
                 inv.expires_in_secs / 60
             );
-            wait_ctrl_c(&engine, true).await?;
+            wait_ctrl_c(&cli, &engine, true).await?;
             engine.invite_cancel();
         }
         Cmd::Serve => {
             engine.start_sync().await?;
             println!("Syncing in the background (vault stays locked). Ctrl+C to stop.");
             println!("Addresses: {:?}", engine.sync_status().listen_addrs);
-            wait_ctrl_c(&engine, false).await?;
+            wait_ctrl_c(&cli, &engine, false).await?;
         }
         Cmd::Sync { addr } => {
             engine.start_sync().await?;
@@ -840,9 +864,11 @@ async fn main() -> Result<()> {
             plain,
             file_password_env,
         } => {
-            unlock(&cli, &engine)?;
+            // A fresh master password check for the export, also when the vault was unlocked.
+            let vault_pw = unlock_with_password(&cli, &engine)?;
             if *plain {
-                let json = Zeroizing::new(engine.export_json()?);
+                let grant = engine.confirm_password(&vault_pw, GrantPurpose::ExportJson)?;
+                let json = Zeroizing::new(engine.export_json(grant)?);
                 lp_files::write(file, json.as_bytes())?;
                 println!(
                     "wrote UNENCRYPTED export to {} — keep it safe and delete it when done",
@@ -861,7 +887,8 @@ async fn main() -> Result<()> {
                     ),
                     None => Zeroizing::new(rpassword::prompt_password("Backup password: ")?),
                 };
-                lp_files::write(file, &engine.export_backup(&pw)?)?;
+                let grant = engine.confirm_password(&vault_pw, GrantPurpose::ExportBackup)?;
+                lp_files::write(file, &engine.export_backup(grant, &pw)?)?;
                 println!("wrote encrypted backup to {}", file.display());
             }
         }

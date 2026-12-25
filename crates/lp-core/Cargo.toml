@@ -33,6 +33,9 @@ p256.workspace = true
 psl.workspace = true
 url.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
 serde_json.workspace = true

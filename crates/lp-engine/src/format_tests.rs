@@ -21,6 +21,8 @@ const PW: &str = "phone master pw";
 
 fn config(dir: &Path, current: u32) -> EngineConfig {
     let mut c = EngineConfig::new(dir, "test").with_current_vault_format(current);
+    // Quick unlock needs a known boot id (`unlock_policy.rs`).
+    c.boot_id = Some("boot".into());
     c.sync = SyncConfig {
         port: 0,
         bind: std::net::Ipv4Addr::LOCALHOST,
@@ -192,7 +194,14 @@ async fn migration_required_vault_refuses_every_write_and_all_sync() {
     migration_required(phone.passkey_can_create(&passkey_request()));
     migration_required(phone.passkey_would_replace(&passkey_request()));
     migration_required(phone.passkey_create(&passkey_request()));
-    let backup = phone.export_backup("backup password").unwrap();
+    let backup = phone
+        .export_backup(
+            phone
+                .confirm_password(PW, GrantPurpose::ExportBackup)
+                .unwrap(),
+            "backup password",
+        )
+        .unwrap();
     migration_required(phone.import_file(&backup, Some("backup password"), None, false));
     migration_required(phone.import_file(b"name,url,username,password\n", None, None, false));
     migration_required(phone.write_device_meta("Phone"));
@@ -220,7 +229,7 @@ async fn migration_required_vault_refuses_every_write_and_all_sync() {
     migration_required(phone.sync_with(laptop_addr, false).await);
     migration_required(phone.add_manual_peer("127.0.0.1:7000", false));
     migration_required(phone.invite_start());
-    migration_required(phone.invite_respond(1, true));
+    migration_required(phone.invite_respond(1, true, None));
     assert!(!phone.sync_running());
     assert!(phone.sync_status().port.is_none());
 
@@ -305,17 +314,36 @@ async fn migration_required_vault_keeps_local_inspection_and_recovery() {
         })
         .unwrap();
     assert!(!assertion.signature.is_empty());
-    assert!(phone.export_json().unwrap().contains("Example login"));
+    assert!(
+        phone
+            .export_json(
+                phone
+                    .confirm_password(PW, GrantPurpose::ExportJson)
+                    .unwrap()
+            )
+            .unwrap()
+            .contains("Example login")
+    );
     assert!(!phone.export_items(false).unwrap().is_empty());
     assert_eq!(phone.passkeys_left_out_of_plain_export().unwrap(), 1);
-    let backup = phone.export_backup("backup password").unwrap();
+    let backup = phone
+        .export_backup(
+            phone
+                .confirm_password(PW, GrantPurpose::ExportBackup)
+                .unwrap(),
+            "backup password",
+        )
+        .unwrap();
     assert!(!phone.catch_up().unwrap());
     let _ = phone.sync_status();
 
     // Local key rewrapping writes no op.
     phone.change_master_password(PW, "new phone pw").unwrap();
     let quick = Key32::random().unwrap();
-    phone.quick_unlock_enable(&quick).unwrap();
+    let grant = phone
+        .confirm_password("new phone pw", GrantPurpose::QuickUnlockEnable)
+        .unwrap();
+    phone.quick_unlock_enable(&quick, grant).unwrap();
     phone.lock();
     assert_eq!(phone.status(), VaultStatus::Locked);
     phone.unlock_quick(&quick).unwrap();
@@ -778,4 +806,19 @@ async fn legacy_revoked_device_is_refused_everywhere() {
             "unexpected error: {err}"
         );
     }
+}
+
+/// Answering a join request whose attempt has already ended fails and leaves nothing behind.
+#[test]
+fn answering_an_ended_join_request_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), CURRENT_VAULT_FORMAT);
+    e.create_vault(PW, "Phone").unwrap();
+    let (tx, rx) = oneshot::channel();
+    let request = (tx, e.session_generation());
+    e.inner.approvals.lock().unwrap().insert(1, request);
+    drop(rx);
+    let r = e.invite_respond(1, false, None);
+    assert!(matches!(r, Err(EngineError::NotFound(_))), "{r:?}");
+    assert!(e.inner.approvals.lock().unwrap().is_empty());
 }

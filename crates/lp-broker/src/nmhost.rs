@@ -23,6 +23,7 @@
 
 use std::future::Future;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -30,7 +31,7 @@ use zeroize::Zeroizing;
 
 use crate::client::{Client, ClientError, Credentials, Options};
 use crate::clients::ClientKind;
-use crate::framing::{MAX_MESSAGE, read_message, write_message};
+use crate::framing::{MAX_MESSAGE, read_message, to_secret_vec, wipe, write_message};
 
 /// The fixed id of the LocalPass extension: Chrome and Edge derive it from the public key in
 /// `extension/manifest.json`, so every unpacked copy gets the same one. Only this extension is
@@ -133,12 +134,13 @@ where
     F: Future<Output = std::io::Result<P>>,
 {
     // The browser's messages are read in one place and queued, so waiting for the app never
-    // leaves half a message read.
-    let (queue, mut browser) = mpsc::channel::<Vec<u8>>(8);
+    // leaves half a message read. They can hold a password or the client secret, so they are
+    // wiped, also when still queued.
+    let (queue, mut browser) = mpsc::channel::<Zeroizing<Vec<u8>>>(8);
     let reader = async move {
         let mut from_browser = from_browser;
         while let Ok(Some(frame)) = read_message(&mut from_browser).await {
-            if queue.send(frame).await.is_err() {
+            if queue.send(Zeroizing::new(frame)).await.is_err() {
                 break;
             }
         }
@@ -148,14 +150,16 @@ where
             let Some(frame) = browser.recv().await else {
                 return 0; // the browser closed the port
             };
-            let Ok(message) = serde_json::from_slice::<Value>(&frame) else {
+            let Ok(mut message) = serde_json::from_slice::<Value>(&frame) else {
                 let _ = write_message(&mut to_browser, &error_frame("invalid", "not JSON")).await;
                 return 0;
             };
             drop(frame);
             match message.get("t").and_then(Value::as_str) {
                 Some("open") => {
-                    let Some(credentials) = credentials_of(&message) else {
+                    let credentials = credentials_of(&message);
+                    wipe(&mut message);
+                    let Some(credentials) = credentials else {
                         let _ = write_message(
                             &mut to_browser,
                             &error_frame("invalid", "open needs clientId and a 32-byte secret"),
@@ -163,7 +167,6 @@ where
                         .await;
                         continue;
                     };
-                    drop(message);
                     let pipe = match connect().await {
                         Ok(pipe) => pipe,
                         Err(e) => {
@@ -251,19 +254,15 @@ where
                             let secret = Zeroizing::new(lp_core::passkey::b64u::encode(
                                 &paired.credentials.secret,
                             ));
-                            let message = Zeroizing::new(
-                                json!({
-                                    "t": "paired",
-                                    "clientId": paired.credentials.client_id,
-                                    "secret": secret.as_str(),
-                                    "status": paired.status,
-                                })
-                                .to_string(),
-                            );
-                            if write_message(&mut to_browser, message.as_bytes())
-                                .await
-                                .is_err()
-                            {
+                            let mut message = json!({
+                                "t": "paired",
+                                "clientId": paired.credentials.client_id,
+                                "secret": secret.as_str(),
+                                "status": paired.status,
+                            });
+                            let bytes = to_secret_vec(&message).expect("a JSON value serializes");
+                            wipe(&mut message);
+                            if write_message(&mut to_browser, &bytes).await.is_err() {
                                 return 0;
                             }
                             return relay(client, &mut browser, &mut to_browser).await;
@@ -278,6 +277,7 @@ where
                     }
                 }
                 _ if is_old_message(&message) => {
+                    wipe(&mut message);
                     let _ = write_message(
                         &mut to_browser,
                         &error_frame(
@@ -289,6 +289,7 @@ where
                     return 0;
                 }
                 _ => {
+                    wipe(&mut message);
                     let _ =
                         write_message(&mut to_browser, &error_frame("invalid", "unknown message"))
                             .await;
@@ -328,10 +329,38 @@ fn credentials_of(message: &Value) -> Option<Credentials> {
     })
 }
 
+/// The app's answer as a `res` message for the browser, or `None` when it is not JSON. The answer
+/// may hold a password: it is only checked and copied once, never parsed into strings.
+fn res_frame(answer: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    #[derive(Deserialize)]
+    struct Answer {
+        id: Option<Value>,
+    }
+    const START: &[u8] = br#"{"t":"res","body":"#;
+    // Skipping a string does not check its UTF-8, so that is done first.
+    let answer = std::str::from_utf8(answer).ok()?;
+    let Answer { id } = serde_json::from_str(answer).ok()?;
+    let len = START.len() + answer.len() + 1;
+    // Chrome takes at most 1 MiB from a native host: an answer that only fits without the
+    // wrapper becomes `tooLarge`, as the app does for bigger ones.
+    if len > MAX_MESSAGE {
+        let refusal = json!({"t": "res", "body": {
+            "id": id, "ok": false,
+            "error": {"code": "tooLarge", "message": "the answer is too large to send"},
+        }});
+        return Some(Zeroizing::new(refusal.to_string().into_bytes()));
+    }
+    let mut frame = Zeroizing::new(Vec::with_capacity(len));
+    frame.extend_from_slice(START);
+    frame.extend_from_slice(answer.as_bytes());
+    frame.push(b'}');
+    Some(frame)
+}
+
 /// Relays `req` messages to the app and its answers back as `res`, until either side ends.
 async fn relay<S, O>(
     client: Client<S>,
-    browser: &mut mpsc::Receiver<Vec<u8>>,
+    browser: &mut mpsc::Receiver<Zeroizing<Vec<u8>>>,
     to_browser: &mut O,
 ) -> i32
 where
@@ -356,42 +385,29 @@ where
                     let Some(frame) = frame else {
                         return 0; // the browser closed the port
                     };
-                    let message: Option<Value> = serde_json::from_slice(&frame).ok();
-                    let body = match message {
-                        Some(Value::Object(mut m))
-                            if m.get("t").and_then(Value::as_str) == Some("req") =>
-                        {
-                            match m.remove("body") {
-                                Some(body @ Value::Object(_)) => body,
-                                _ => {
-                                    let _ = write_message(
-                                        to_browser,
-                                        &error_frame("invalid", "req needs an object body"),
-                                    )
-                                    .await;
-                                    continue;
-                                }
-                            }
+                    // What is not JSON becomes null, an unknown message.
+                    let mut message: Value = serde_json::from_slice(&frame).unwrap_or_default();
+                    let is_req = message.get("t").and_then(Value::as_str) == Some("req");
+                    let is_old = is_old_message(&message);
+                    let body = message
+                        .get("body")
+                        .filter(|body| is_req && body.is_object())
+                        .map(|body| to_secret_vec(body).expect("a JSON value serializes"));
+                    wipe(&mut message);
+                    let Some(bytes) = body else {
+                        let (code, text) = if is_req {
+                            ("invalid", "req needs an object body")
+                        } else if is_old {
+                            ("updateRequired", "this extension is too old")
+                        } else {
+                            ("invalid", "unknown message")
+                        };
+                        let _ = write_message(to_browser, &error_frame(code, text)).await;
+                        if is_req {
+                            continue;
                         }
-                        Some(m) if is_old_message(&m) => {
-                            let _ = write_message(
-                                to_browser,
-                                &error_frame("updateRequired", "this extension is too old"),
-                            )
-                            .await;
-                            return 0;
-                        }
-                        _ => {
-                            let _ = write_message(
-                                to_browser,
-                                &error_frame("invalid", "unknown message"),
-                            )
-                            .await;
-                            return 0;
-                        }
+                        return 0;
                     };
-                    let bytes = Zeroizing::new(serde_json::to_vec(&body).expect("a JSON value serializes"));
-                    drop(body);
                     match tx.send(&bytes).await {
                         Ok(()) => {}
                         Err(ClientError::Remote { code, message }) => {
@@ -416,23 +432,10 @@ where
                         .await;
                         return 0;
                     };
-                    let Ok(body) = serde_json::from_slice::<Value>(&answer) else {
+                    let Some(frame) = res_frame(&answer) else {
                         continue;
                     };
-                    let id = body.get("id").cloned();
-                    let wrapped = Zeroizing::new(json!({"t": "res", "body": body}).to_string());
-                    // Chrome takes at most 1 MiB from a native host: an answer that only fits
-                    // without the wrapper becomes `tooLarge`, as the app does for bigger ones.
-                    let sent = if wrapped.len() > MAX_MESSAGE {
-                        let refusal = json!({"t": "res", "body": {
-                            "id": id, "ok": false,
-                            "error": {"code": "tooLarge", "message": "the answer is too large to send"},
-                        }});
-                        write_message(to_browser, refusal.to_string().as_bytes()).await
-                    } else {
-                        write_message(to_browser, wrapped.as_bytes()).await
-                    };
-                    if sent.is_err() {
+                    if write_message(to_browser, &frame).await.is_err() {
                         return 0;
                     }
                 }
@@ -520,6 +523,47 @@ pub fn run(_args: &[String], _launch_app: LaunchApp<'_>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_are_wrapped_unchanged() {
+        for body in [
+            json!({"id": 1, "ok": true, "result": {"password": "p\"\\\n\u{1}ä€🔑", "totpCode": null}}),
+            json!({"id": 18_446_744_073_709_551_615u64, "ok": false, "error": {"code": "x", "message": "}"}}),
+            json!({"ok": true}),
+        ] {
+            let frame = res_frame(&serde_json::to_vec(&body).unwrap()).unwrap();
+            assert_eq!(frame.len(), frame.capacity());
+            let sent: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(sent, json!({"t": "res", "body": body}));
+        }
+        for bad in [
+            &b"{\"id\":1"[..],
+            b"{\"id\":1} x",
+            b"{\"id\":1,\"a\":\"\xff\"}",
+            b"",
+        ] {
+            assert!(res_frame(bad).is_none());
+        }
+    }
+
+    /// The limit counts the wrapper: 19 bytes around the answer.
+    #[test]
+    fn an_answer_that_only_fits_without_the_wrapper_is_too_large() {
+        let answer = |len: usize| {
+            let empty = br#"{"id":7,"result":""}"#.len();
+            format!(r#"{{"id":7,"result":"{}"}}"#, "x".repeat(len - empty)).into_bytes()
+        };
+        let fits = res_frame(&answer(MAX_MESSAGE - 19)).unwrap();
+        assert_eq!(fits.len(), MAX_MESSAGE);
+        let refused = res_frame(&answer(MAX_MESSAGE - 18)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&refused).unwrap(),
+            json!({"t": "res", "body": {
+                "id": 7, "ok": false,
+                "error": {"code": "tooLarge", "message": "the answer is too large to send"},
+            }})
+        );
+    }
 
     #[test]
     fn browser_invocations_are_recognised() {
