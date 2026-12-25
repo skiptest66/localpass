@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Globe, KeyRound, ShieldQuestion } from "lucide-react";
-import { api, errorText, onEvent, type AppInfo, type ClientKind, type PairingRequest } from "./lib/api";
+import { api, errorText, onEvent, type AppInfo, type ClientKind, type PairingRequest, type VaultStatus } from "./lib/api";
 import { platformLabel } from "./lib/format";
 import { Button, ConfirmPasswordModal, Modal, Spinner } from "./components/ui";
 import { useToast } from "./components/Toaster";
@@ -9,7 +9,8 @@ import { Unlock } from "./screens/Unlock";
 import { Shell } from "./screens/Shell";
 import { VerifyDialog } from "./components/VerifyDialog";
 import { ScanOverlay } from "./components/ScanOverlay";
-import { approvalsStayOpen, spacedCode } from "./lib/broker";
+import { spacedCode } from "./lib/broker";
+import { closeScan } from "./lib/scan";
 
 function applyTheme(theme: string) {
   const dark = theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
@@ -43,9 +44,30 @@ export default function App() {
   const [lastSyncMs, setLastSyncMs] = useState<number | null>(null);
   const lastTouch = useRef(0);
 
+  // A lock reloads the page, so revealed and typed secrets leave its memory. Only a page that has
+  // seen the vault unlocked does it, once: the event of the same lock can still reach the new page.
+  const page = useRef<"new" | "unlocked" | "leaving">("new");
+  /** True once this page is being reloaded. It must not change any more: showing the unlock screen
+   *  here would ask for Windows Hello, and the new page would ask again. */
+  const leaveOnLock = useCallback((status: VaultStatus) => {
+    if (page.current === "leaving") return true;
+    if (status === "unlocked") page.current = "unlocked";
+    else if (page.current === "unlocked") {
+      page.current = "leaving";
+      closeScan().then(() => window.location.reload());
+      return true;
+    }
+    return false;
+  }, []);
+
   const refresh = useCallback(() => {
-    api.appInfo().then(setInfo).catch((e) => toast(errorText(e), "error"));
-  }, [toast]);
+    api
+      .appInfo()
+      .then((next) => {
+        if (!leaveOnLock(next.status)) setInfo(next);
+      })
+      .catch((e) => toast(errorText(e), "error"));
+  }, [leaveOnLock, toast]);
 
   useEffect(refresh, [refresh]);
 
@@ -64,14 +86,8 @@ export default function App() {
     const unlisten = onEvent((e) => {
       switch (e.type) {
         case "status":
-          refresh();
-          if (!approvalsStayOpen(e.status)) {
-            // Nothing a browser asked may be answered over a locked vault (Rust refuses it too).
-            setPairing(null);
-            setBrowserPairing(null);
-            setOverwrite(null);
-            setVerify(null);
-          }
+          // The reload also closes what a browser or a new device asked (Rust refuses it too).
+          if (!leaveOnLock(e.status)) refresh();
           break;
         case "vaultChanged":
           window.dispatchEvent(new Event("lp-vault-changed"));
@@ -154,7 +170,7 @@ export default function App() {
     return () => {
       unlisten.then((f) => f());
     };
-  }, [refresh, toast]);
+  }, [leaveOnLock, refresh, toast]);
 
   // A phone sleeps in the background: on return, pick up a lock that happened meanwhile
   // and sync right away.

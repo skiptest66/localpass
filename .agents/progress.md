@@ -5,32 +5,36 @@ Done:
 - Tasks 0-7 committed as 88eeb2a (local, not pushed; a5381b4 is not pushed either). Secret fields, notes, custom
   fields and their history are sealed in RAM; every reader goes through the `VaultState` accessors.
 - 2026-12-24: independent review of Tasks 6-7: no critical or high; 1 medium and 4 low findings fixed. The fixes are
-  committed as a67c5db (not pushed). What was fixed and what was left as is: plan, "Changes (2026-12-24)".
+  committed as a67c5db. What was fixed and what was left as is: plan, "Changes (2026-12-24)".
 - 2026-12-25: Task 8 (Windows `ProtectedKey32` for the sealer keys, one unwrap per batch) done, checked by the main
-  session, committed on top of a67c5db (not pushed). Details and differences: plan, "Changes (2026-12-25)".
+  session, committed on top of a67c5db. Details and differences: plan, "Changes (2026-12-25)".
 - 2026-12-25: Task 9 (`Unlocked.vk` wrapped) and the fixes from the independent review of Tasks 8-9 (nothing critical or
-  high) done, checked by the main session, committed on top of a0e8542 (not pushed). Session B is complete.
+  high) done, checked by the main session, committed on top of a0e8542. Session B is complete.
 - 2026-12-25: Task 10 (no plaintext in an open recovery preview or survivor review, KEK protected, `ItemView` wiped) done,
-  checked by the main session, committed as e0c4d04 (not pushed). It keeps no copies instead of sealed ones: plan, "Changes (2026-12-25, Task 10)".
+  checked by the main session, committed as e0c4d04. It keeps no copies instead of sealed ones: plan, "Changes (2026-12-25, Task 10)".
 - 2026-12-25: Task 11 (copies on the broker, helper and UI paths wiped) done, checked by the main session, committed
-  as cd7ae1f (not pushed). Differences and what stays: plan, "Changes (2026-12-25, Task 11)".
-- 2026-12-25: Task 12 (release builds keep memory out of crash dumps) done, checked by the main session, committed
-  on top of cd7ae1f (not pushed). Linux uses `coredump_filter`, not the prctl: plan, last "Changes" section.
-- Checks after the last code change: all steps of `scripts/verify` pass (run by the main session, 2026-12-25): 751
-  Rust tests (6 ignored) and 523 extension tests. The Linux branch and test of Task 12 were not compiled for Linux.
-  `app/`: `bun run build` and `bun test` (55) passed on 2026-12-24, not re-run (no frontend change). Not run: browser e2e
+  as cd7ae1f. Differences and what stays: plan, "Changes (2026-12-25, Task 11)".
+- 2026-12-25: Task 12 (release builds keep memory out of crash dumps) done, checked by the main session, committed as
+  7a0d293. Linux uses `coredump_filter`, not the prctl: plan, "Changes (2026-12-25, Task 12)".
+- 2026-12-25: Task 13 (the web view reloads once on every lock) done, checked by the main session,
+  committed on top of 7a0d293. Details: plan, "Changes (2026-12-25, Task 13)".
+- Checks after the last code change (Task 13, by the main session): `app/` `bun run build` and `bun test` (57), extension
+  type-check and tests (523), `e2e/app-recovery.ts` and `e2e/app-pairing.ts` pass. No Rust change since the main
+  session's `scripts/verify` of Task 12 (751 Rust tests, 6 ignored), so the Rust tests were not re-run. The Linux
+  branch and test of Task 12 were not compiled for Linux. Not run: browser e2e
   (`e2e/run.ts` is worth running, the helper's relay changed; it temporarily changes the real Chrome registry entry and
   restores it), release, Android and Linux builds, CI, device checks.
 - Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): about 200 ms plain, 1.0 s
   sealed on a loaded machine; 170-178 and 920-946 ms on a quieter one. Compare builds only in alternating runs: low
   memory (WSL) once tripled the numbers.
-In progress: nothing half-done.
-Next step: Task 13 (reload the web view on lock, `app/src/App.tsx`): read the
-  plan's Task 13, brief one Opus agent (medium effort), check the diff, re-run the checks. Then Task 14 and a
-  fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
+In progress: nothing half-done. Tasks 0-13 were pushed to `0.4.1` on 2026-12-25 (look at CI on PR #9).
+Next step: the Linux session below, then Task 14 and a fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
 Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
   alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
-Waiting on: owner device checks for 0.4.1 (below).
+Waiting on: owner device checks for 0.4.1 (below). Owner: turn "start at login" on again in the installed LocalPass.
+  The first `e2e/app-recovery.ts` run on 2026-12-25 (14:30) removed its autostart entry from the Run key.
+Gotcha: `e2e/app-recovery.ts` removes that entry whenever it exists (all profiles share the name `LocalPass`; onboarding
+  with "Sync in the background" off disables it). Fix this before running it again with autostart on.
 Do not commit `audit/localpass-phase9-windows/` or its zip (transfer copy from 2026-11-19).
 Verify: scripts/verify && cargo test -p lp-broker && (cd app && bun run build && bun test)
 
@@ -41,6 +45,18 @@ Still open from 0.4.1 (PR #9 draft, CI green on 0eacf21, the last pushed commit;
   Cancel on a Brave Origin unlock, and with a release build `cat /proc/$(pidof localpass)/coredump_filter` shows
   00000000 and "Scan QR on screen" still works (Task 12). Then set plan statuses in docs/plans/README.md.
 - Owner to review decisions 0002 (quick-unlock password rules) and 0003 (notes sealed, out of search; draft).
+Linux session on the owner's CachyOS laptop (after the push), in this order:
+1. `git switch 0.4.1 && git pull`
+2. `scripts/verify`, then `cd app && bun install && bun run build && bun test`
+3. Core dump comparison: a small C program with a marker string on its heap that aborts, once with the default filter
+   and once after writing 0 to `/proc/self/coredump_filter`; count the marker with grep in `coredumpctl dump`.
+4. A release build, started with the owner's OK: `cat /proc/$(pidof localpass)/coredump_filter` shows 00000000, for the
+   app and for its WebKitWebProcess children.
+5. "Scan QR on screen" (the owner clicks the picker).
+6. Lock and auto-lock return to the unlock screen with one reload, and a hidden window stays hidden.
+7. `cd extension && bun install`, then `cargo build -p lp-broker --examples && bun run build --e2e && bun run e2e/run.ts`
+   and `bun run e2e/passkeys.ts` (on Linux they use a throwaway home and profile).
+8. Owner: Devices hide/unhide, and Cancel on a Brave Origin unlock.
 Rules from the owner:
 - Fixes go on `0.4.1`. Tag/release ONLY on request; re-releasing 0.4.1 means deleting the pushed v0.4.1 tag
   (1a715f8): confirm first. Firefox is unmaintained (decision 0001).

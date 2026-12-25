@@ -158,7 +158,7 @@ async function scenario() {
     locked.send({ t: "pair", name: "Brave extension" });
     check("a third browser gets a code", (await locked.recv())?.t === "pairing");
     await ui.waitForText("Connect a browser?");
-    await ui.invoke("lock", {});
+    await ui.lock();
     const answer = await locked.recv();
     check("locking refuses the waiting pairing", answer?.t === "error" && answer?.code === "denied", JSON.stringify(answer));
     await locked.finish();

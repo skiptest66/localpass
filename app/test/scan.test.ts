@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, mock, test } from "bun:test";
 
 let pendingScan: { resolve: (r: { content: string }) => void; reject: (e: Error) => void } | null = null;
 let cancelCalls = 0;
+let cancelAnswer: Promise<void> = Promise.resolve();
 let backHandler: (() => void) | null = null;
 let backUnregistered = 0;
 let permission = "granted";
@@ -23,6 +24,7 @@ mock.module("@tauri-apps/plugin-barcode-scanner", () => ({
   cancel: async () => {
     cancelCalls++;
     pendingScan = null;
+    await cancelAnswer;
   },
 }));
 mock.module("@tauri-apps/api/app", () => ({
@@ -32,11 +34,12 @@ mock.module("@tauri-apps/api/app", () => ({
   },
 }));
 
-const { scanQr, cancelScan } = await import("../src/lib/scan");
+const { scanQr, cancelScan, closeScan } = await import("../src/lib/scan");
 
 beforeEach(() => {
   pendingScan = null;
   cancelCalls = 0;
+  cancelAnswer = Promise.resolve();
   backHandler = null;
   backUnregistered = 0;
   permission = "granted";
@@ -115,5 +118,37 @@ describe("scanQr", () => {
     permission = "denied";
     await expect(scanQr()).rejects.toThrow("Camera access is off");
     expect(classes.has("scanning")).toBe(false);
+  });
+});
+
+describe("closeScan (before a lock reloads the page)", () => {
+  test("waits for the plugin's cancel and gives the Back button back", async () => {
+    let answer = () => {};
+    cancelAnswer = new Promise((resolve) => (answer = resolve));
+    const result = scanQr();
+    await tick();
+    let closed = false;
+    const closing = closeScan().then(() => (closed = true));
+    await tick();
+    expect(cancelCalls).toBe(1);
+    expect(backUnregistered).toBe(1);
+    expect(closed).toBe(false);
+    answer();
+    await closing;
+    expect(await result).toBeNull();
+  });
+
+  test("a cancel that never answers does not hold the page", async () => {
+    cancelAnswer = new Promise(() => {});
+    void scanQr();
+    await tick();
+    const start = Date.now();
+    await closeScan();
+    expect(Date.now() - start).toBeLessThan(1500);
+  });
+
+  test("does nothing without a scan", async () => {
+    await closeScan();
+    expect(cancelCalls).toBe(0);
   });
 });

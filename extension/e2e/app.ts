@@ -235,7 +235,8 @@ try {
   check("signing in with it through the real app works", (await rpStatus(signIn, "signed-in")) === "signed-in");
 
   // Locking the app makes the extension ask for an unlock; unlocking in the app lets it continue.
-  await invoke("lock", {});
+  // Not awaited in the page: the lock reloads it, which may take the answer with it.
+  await ui.eval("void window.__TAURI_INTERNALS__.invoke('lock')");
   await page.goto(`http://localhost:${site.port}/login`);
   await page.bringToFront(); // focus events only fire in the tab in front
   await sleep(500);

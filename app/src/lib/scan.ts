@@ -33,9 +33,18 @@ export function useScanning(): boolean {
 // Cancel and the Back button left the see-through scanning screen on top. Settle it here.
 let endScan: (() => void) | null = null;
 
-export function cancelScan() {
-  cancel().catch(() => {});
+export function cancelScan(): Promise<void> {
+  const answered = cancel().catch(() => {});
   endScan?.();
+  return answered;
+}
+
+/** Ends a running scan before the page reloads. The camera view and the Back button's listener live
+ *  in Kotlin and outlast the page: the new one would sit over a camera nobody can close. */
+export async function closeScan(): Promise<void> {
+  if (!scanning) return;
+  // A plugin that does not answer must not keep the page.
+  await Promise.race([cancelScan(), new Promise((resolve) => setTimeout(resolve, 500))]);
 }
 
 /** Opens the camera and resolves with the first QR code's text, or null if the user backs out. */

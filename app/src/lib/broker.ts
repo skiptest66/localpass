@@ -1,4 +1,4 @@
-import type { ListenerStatus, PairingWindow, VaultStatus } from "./api";
+import type { ListenerStatus, PairingWindow } from "./api";
 
 /** What Settings shows about the browser connection when it is not running: a line of text and
  *  whether "Try again" helps. `null` while it runs, starts, or does not exist on this platform. */
@@ -11,12 +11,6 @@ export function listenerProblem(status: ListenerStatus | undefined): { text: str
     default:
       return null;
   }
-}
-
-/** Approval dialogs from browsers (connect, replace, "is it you?") never stay open over a vault
- *  that is not unlocked: the app withdraws them in Rust too. */
-export function approvalsStayOpen(status: VaultStatus): boolean {
-  return status === "unlocked";
 }
 
 /** The unlock screen's line about a waiting browser: what it wants, else who it is. */

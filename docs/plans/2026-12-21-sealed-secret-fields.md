@@ -1,4 +1,4 @@
-Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, Session C: Tasks 10-12 done 2026-12-25; see the "Changes (2026-12-25)" sections; next: Tasks 13-14, then a review of Session C).
+Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, Session C: Tasks 10-13 done 2026-12-25; see the "Changes (2026-12-25)" sections; next: Task 14, then a review of Session C).
 
 # Plan: keep secret fields sealed in RAM while unlocked (KeePass-style), plus the remaining memory items
 
@@ -360,3 +360,33 @@ For Task 14 (README limits):
 - Not covered: WebView2's own processes, the native-messaging helper, and dumps a user or an administrator takes on
   purpose (Task Manager, ProcDump, gcore run as root).
 - The same user can still read `/proc/<pid>/mem` as far as the system's ptrace rules allow.
+
+## Changes (2026-12-25, Task 13)
+
+Done. A page that has seen the vault unlocked reloads itself once when it learns of a lock, from the `status` event or
+from an `app_info` answer, whichever comes first (`leaveOnLock` in `App.tsx`). Differences from the task text:
+
+- Not every `locked` event reloads: a new page can still get the event of the same lock, and then only refreshes.
+- The old page changes nothing more once it is leaving. It never shows the unlock screen, which would ask for Windows
+  Hello before the new page asks again.
+- A running QR scan (Android) is cancelled first, for at most half a second (`closeScan` in `scan.ts`). The scanner
+  plugin and Tauri's Back button listener have no page-load hook: the camera view would stay and Back would do nothing.
+- `approvalsStayOpen` is gone; the reload closes the approval dialogs.
+
+Tests: `e2e/app-recovery.ts` locks with the command and with the Lock button, and checks one reload, no unlock screen in
+the old page, and a window that stays hidden. These checks fail without the reload. `closeScan` has unit tests.
+
+Not tested: auto-lock, OS lock, a browser's lock request and "Lock and require password" (they send the same event), a
+real Windows Hello prompt, Android and Linux. `e2e/app.ts` was adapted by reading only.
+
+What stays:
+
+- Tauri drops a page's event listeners only with the window, so each reload leaves one small entry in Rust.
+- A message shown at the moment of the lock is lost with the page.
+- The new page is light until the theme is applied, as at app start: about 35 ms in a hidden debug window.
+
+Found on the way, not fixed: `app-recovery.ts` deletes the owner's LocalPass autostart entry. All profiles share the
+entry name, and onboarding with "Sync in the background" off removes it.
+
+For Task 14 (README limits): a reload lets the page's old memory go, it does not wipe it. When it is really freed is up
+to WebView2, WebKitGTK or Android WebView.
