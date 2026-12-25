@@ -1,7 +1,7 @@
 # Progress (updated 2026-12-25)
-Goal: finish and release 0.4.1 from branch `0.4.1` (draft PR #9).
+Goal: finish and release 0.4.1 from branch `0.4.1` (PR #9 merged; the release fix de29455 is not in `main` yet).
 Plan: docs/plans/2026-12-25-finish-and-release-0-4-1.md (approved 2026-12-25; read its "Changes" section too)
-Done: Tasks 0-4 (2026-12-25), committed, not pushed yet:
+Done: Tasks 0-4 (2026-12-25), merged with PR #9:
 - Task 1 (a6a7162) and Task 4: the Windows Hello dialog comes back in front after a wrong PIN, and an unanswered quick
   unlock dialog is closed when it no longer applies. Checked with the owner and on the real app, see "Results of Tasks 1-4".
 - Task 2 (9aa2fc8): the change-password and backup dialogs say what a new password needs.
