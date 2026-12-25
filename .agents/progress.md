@@ -13,18 +13,20 @@ Done:
 - 2026-12-25: Task 10 (no plaintext in an open recovery preview or survivor review, KEK protected, `ItemView` wiped) done,
   checked by the main session, committed as e0c4d04 (not pushed). It keeps no copies instead of sealed ones: plan, "Changes (2026-12-25, Task 10)".
 - 2026-12-25: Task 11 (copies on the broker, helper and UI paths wiped) done, checked by the main session, committed
-  on top of e0c4d04 (not pushed). Differences and what stays: plan, last "Changes" section.
-- Checks after the last code change: all steps of `scripts/verify` and `cargo test -p lp-broker` (150) pass (run by the main
-  session, 2026-12-25). Counts from the agent's run before the last follow-up: 750 Rust and 523 extension tests.
+  as cd7ae1f (not pushed). Differences and what stays: plan, "Changes (2026-12-25, Task 11)".
+- 2026-12-25: Task 12 (release builds keep memory out of crash dumps) done, checked by the main session, committed
+  on top of cd7ae1f (not pushed). Linux uses `coredump_filter`, not the prctl: plan, last "Changes" section.
+- Checks after the last code change: all steps of `scripts/verify` pass (run by the main session, 2026-12-25): 751
+  Rust tests (6 ignored) and 523 extension tests. The Linux branch and test of Task 12 were not compiled for Linux.
   `app/`: `bun run build` and `bun test` (55) passed on 2026-12-24, not re-run (no frontend change). Not run: browser e2e
   (`e2e/run.ts` is worth running, the helper's relay changed; it temporarily changes the real Chrome registry entry and
-  restores it), Android and Linux builds, CI, device checks.
+  restores it), release, Android and Linux builds, CI, device checks.
 - Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): about 200 ms plain, 1.0 s
   sealed on a loaded machine; 170-178 and 920-946 ms on a quieter one. Compare builds only in alternating runs: low
   memory (WSL) once tripled the numbers.
 In progress: nothing half-done.
-Next step: Task 12 (crash-dump exclusion, release builds only; root `Cargo.toml` and the app's lib.rs): read the
-  plan's Task 12, brief one Opus agent (medium effort), check the diff, re-run the checks. Then Tasks 13-14 and a
+Next step: Task 13 (reload the web view on lock, `app/src/App.tsx`): read the
+  plan's Task 13, brief one Opus agent (medium effort), check the diff, re-run the checks. Then Task 14 and a
   fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
 Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
   alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
@@ -36,7 +38,8 @@ Still open from 0.4.1 (PR #9 draft, CI green on 0eacf21, the last pushed commit;
 - Owner device checks: Windows #2 Cancel with a browser waiting, #6 password after Hello for export/approve/quick
   unlock, #4 reboot / Fast Startup / sign-out / Win+L setting / "Lock and require password" / in-memory mode;
   Android clippy for aarch64, fingerprint + reboot/screen-off password, `e2e/android.ts`; Linux Devices hide/unhide,
-  Cancel on a Brave Origin unlock. Then set plan statuses in docs/plans/README.md.
+  Cancel on a Brave Origin unlock, and with a release build `cat /proc/$(pidof localpass)/coredump_filter` shows
+  00000000 and "Scan QR on screen" still works (Task 12). Then set plan statuses in docs/plans/README.md.
 - Owner to review decisions 0002 (quick-unlock password rules) and 0003 (notes sealed, out of search; draft).
 Rules from the owner:
 - Fixes go on `0.4.1`. Tag/release ONLY on request; re-releasing 0.4.1 means deleting the pushed v0.4.1 tag

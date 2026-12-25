@@ -637,6 +637,32 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Keeps this process's memory out of crash dumps (called in release builds only).
+/// Linux: no memory mapping goes into a core dump; child processes (WebKitGTK) inherit this. Not
+/// `PR_SET_DUMPABLE`: it makes `/proc/<pid>` root-owned, and the desktop portal behind "Scan QR
+/// on screen" must open `/proc/<pid>/root` of its caller.
+/// Windows: error reports leave out the heap.
+fn keep_memory_out_of_crash_dumps() {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = std::fs::write("/proc/self/coredump_filter", "0") {
+        warn!(error = %e, "crash dumps may contain this process's memory");
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ErrorReporting::{
+            WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags,
+        };
+        // SAFETY: a plain flag, no pointers.
+        let hr = unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
+        if hr < 0 {
+            warn!(
+                hresult = format!("{hr:#010x}"),
+                "crash dumps may contain this process's memory"
+            );
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     {
@@ -656,6 +682,9 @@ pub fn run() {
         #[cfg(desktop)]
         let registry = registry.with(applog::layer());
         registry.init();
+    }
+    if !cfg!(debug_assertions) {
+        keep_memory_out_of_crash_dumps();
     }
 
     let profile = std::env::var("LOCALPASS_PROFILE")
@@ -923,4 +952,30 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn core_dumps_leave_out_all_memory() {
+        super::keep_memory_out_of_crash_dumps();
+        let filter = std::fs::read_to_string("/proc/self/coredump_filter").unwrap();
+        assert_eq!(u32::from_str_radix(filter.trim(), 16), Ok(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn error_reports_leave_out_the_heap() {
+        use windows_sys::Win32::System::ErrorReporting::{
+            WER_FAULT_REPORTING_FLAG_NOHEAP, WerGetFlags,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        super::keep_memory_out_of_crash_dumps();
+        let mut flags = 0;
+        // SAFETY: the current process's pseudo handle and a writable out value.
+        let hr = unsafe { WerGetFlags(GetCurrentProcess(), &mut flags) };
+        assert!(hr >= 0, "{hr:#010x}");
+        assert_ne!(flags & WER_FAULT_REPORTING_FLAG_NOHEAP, 0);
+    }
 }

@@ -1,4 +1,4 @@
-Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, Session C: Tasks 10-11 done 2026-12-25; see the "Changes (2026-12-25)" sections; next: Tasks 12-14, then a review of Session C).
+Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, Session C: Tasks 10-12 done 2026-12-25; see the "Changes (2026-12-25)" sections; next: Tasks 13-14, then a review of Session C).
 
 # Plan: keep secret fields sealed in RAM while unlocked (KeePass-style), plus the remaining memory items
 
@@ -334,3 +334,29 @@ Known and left as is:
 - `random_bytes` returns by value (possible stack copy); `b64u::decode` can leave a partly decoded buffer on bad input.
 
 That the memory is wiped was checked by reading only; no test reads freed memory.
+
+## Changes (2026-12-25, Task 12)
+
+Done. `keep_memory_out_of_crash_dumps` in the app's `lib.rs` is called at the start of `run()`, right after logging is
+set up, in release builds only. A failure is logged, not fatal. Differences from the task text:
+
+- Linux writes `0` to `/proc/self/coredump_filter` instead of calling `prctl(PR_SET_DUMPABLE, 0)`. The prctl makes
+  `/proc/<pid>` root-owned; xdg-desktop-portal opens `/proc/<pid>/root` of its caller and fails with EACCES, and "Scan
+  QR on screen" goes through that portal. Measured in Fedora: another process of the same user cannot open
+  `/proc/<pid>/root` after the prctl, and can after setting the filter.
+- With the filter at 0 no memory mapping is dumped (core(5)). Child processes inherit it, also across `execve`, so
+  WebKitGTK's processes are covered too.
+- The approved "Done when" (`Dumpable: 0`) no longer applies.
+
+Tests: one per platform calls the function and reads the state back (`WerGetFlags`; `/proc/self/coredump_filter`). The
+Windows one passes, and fails when the function does nothing. The Linux one was not run on the Windows machine.
+
+No real Linux core dump was inspected (WSL's core handler does not run there). Manual check for the owner, with a release
+build on Linux: `cat /proc/$(pidof localpass)/coredump_filter` shows `00000000`, and "Scan QR on screen" still works.
+
+For Task 14 (README limits):
+
+- Registers can still appear in a dump, and on Windows thread stacks too (NOHEAP leaves out only the heap).
+- Not covered: WebView2's own processes, the native-messaging helper, and dumps a user or an administrator takes on
+  purpose (Task Manager, ProcDump, gcore run as root).
+- The same user can still read `/proc/<pid>/mem` as far as the system's ptrace rules allow.
