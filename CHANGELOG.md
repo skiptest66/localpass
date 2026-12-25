@@ -2,10 +2,40 @@
 
 All notable changes to LocalPass. Generated from commit messages (Conventional Commits) by git-cliff.
 
-## 0.4.1 - 2026-12-18
+## 0.4.1 - 2026-12-25
 
 ### Added
 - **linux:** Register the browser helper with Brave Origin
+- Master password for sensitive actions and after boot/OS lock; cancel browser unlock; hide stale devices
+- **security:** Keep secret fields sealed in memory while unlocked
+- **security:** Wrap the in-memory sealing keys with CryptProtectMemory
+- **security:** Keep the vault key wrapped in memory while unlocked
+- **security:** Keep no secret values in an open recovery or join review
+- **security:** Wipe secret copies on the broker, helper and app paths
+- **security:** Keep the app's memory out of crash dumps in release builds
+- **security:** Reload the app's page when the vault locks
+
+
+### Documentation
+- **agents:** Update progress and record the Firefox decision
+- **agents:** Close the 0.4.1 release work until more fixes land
+- **agents:** Record the 0.4.1 fixes commit and CI result
+- Say what is protected in memory and in crash dumps
+- **agents:** Record the Windows device checks for 0.4.1
+- Approve the plan to finish and release 0.4.1
+- Record the 0.4.1 device checks and close its plans
+
+
+### Fixed
+- **unlock:** Keep unlock policy across crashed recoveries and failed writes
+- **security:** Wipe secrets left in memory after unlock and lock
+- **security:** Retry ops whose sealing failed and wipe leftover plaintext
+- **deps:** Update tao to 0.37.3 for RUSTSEC-2026-0717
+- **app:** Leave autostart alone in a LOCALPASS_PROFILE instance
+- **sync:** An old pairing attempt no longer closes a newer invite
+- **sync:** End a pairing attempt when its invite is cancelled or replaced
+- **app:** Keep the Windows Hello dialog in front and close it when it no longer applies
+- **app:** Say what a new master or backup password needs
 
 
 ### Maintenance
@@ -13,12 +43,19 @@ All notable changes to LocalPass. Generated from commit messages (Conventional C
 - **arch:** Add a PKGBUILD for Arch-based Linux
 - Add scripts/verify, agent notes and the CachyOS plan
 - **release:** Build the Arch package on every release tag
+- **release:** Stop building and releasing the Firefox add-on
+- **engine:** Keep sync off between the concurrent edits in snapshot tests
+- **engine:** Wait for running sync sessions when a device goes offline
+- **android:** Check the unlock policy on the emulator
 
 
 ### Other
 - Merge pull request #8 from skiptest66/cachyos-brave-origin
 
 CachyOS / Arch support, Brave Origin and an Arch release package
+- Merge pull request #9 from skiptest66/0.4.1
+
+0.4.1: stricter unlock rules, secrets sealed in memory, pairing and Windows Hello fixes
 
 
 ### Security
