@@ -529,6 +529,7 @@ impl Engine {
                 }
                 OpTime::Legacy(_) => &[],
             };
+            let vk = s.vk.open()?;
             let written = ctx.replica.append_local_data_batch(clock_meta, |first| {
                 ops.iter()
                     .enumerate()
@@ -536,7 +537,7 @@ impl Engine {
                         create_versioned_data_op(
                             ctx.op_version,
                             ctx.vault_id,
-                            &s.vk,
+                            &vk,
                             &s.sk,
                             first + i as u64,
                             op,
@@ -544,6 +545,7 @@ impl Engine {
                     })
                     .collect()
             })?;
+            drop(vk);
             for (signed, op) in written.iter().zip(&ops) {
                 s.state.apply(ctx.me, signed.seq(), op)?;
                 s.applied.insert(ctx.me, signed.seq());

@@ -84,7 +84,7 @@ pub fn seal_vault_keys(
         nk: keys.nk.as_bytes().to_vec(),
         noise: keys.noise.secret().as_bytes().to_vec(),
     };
-    let plain = Zeroizing::new(cbor::to_vec(&bundle)?);
+    let plain = cbor::to_secret_vec(&bundle)?;
     Ok(crypto::seal(wrapping, &aad(kind, vault, &me), &plain)?)
 }
 
@@ -131,7 +131,7 @@ pub fn seal_net(
         nk: nk.as_bytes().to_vec(),
         noise: noise.secret().as_bytes().to_vec(),
     };
-    let plain = Zeroizing::new(cbor::to_vec(&bundle)?);
+    let plain = cbor::to_secret_vec(&bundle)?;
     Ok(crypto::seal(ds, &aad(b"net", vault, me), &plain)?)
 }
 

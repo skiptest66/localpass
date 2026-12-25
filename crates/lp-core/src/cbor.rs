@@ -14,7 +14,7 @@ pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 }
 
 /// The length of `value`'s encoding, without producing it.
-pub(crate) fn encoded_len<T: Serialize + ?Sized>(value: &T) -> Result<usize> {
+pub fn encoded_len<T: Serialize + ?Sized>(value: &T) -> Result<usize> {
     struct Counter(usize);
     impl std::io::Write for Counter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -33,7 +33,7 @@ pub(crate) fn encoded_len<T: Serialize + ?Sized>(value: &T) -> Result<usize> {
 
 /// [`to_vec`] for plaintext: the buffer is wiped on drop and never reallocates, which would leave
 /// unwiped copies in freed memory.
-pub(crate) fn to_secret_vec<T: Serialize + ?Sized>(value: &T) -> Result<Zeroizing<Vec<u8>>> {
+pub fn to_secret_vec<T: Serialize + ?Sized>(value: &T) -> Result<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(Vec::with_capacity(encoded_len(value)?));
     ciborium::ser::into_writer(value, &mut *out).map_err(|e| CoreError::Encode(e.to_string()))?;
     Ok(out)

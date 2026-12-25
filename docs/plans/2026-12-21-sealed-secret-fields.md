@@ -1,4 +1,4 @@
-Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Task 8 done 2026-12-25, see "Changes (2026-12-25)"; next: Task 9, then a review of 8-9).
+Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Session B done 2026-12-25: Tasks 8-9 and their review, see the two "Changes (2026-12-25)" sections; next: Session C, Tasks 10-14).
 
 # Plan: keep secret fields sealed in RAM while unlocked (KeePass-style), plus the remaining memory items
 
@@ -256,3 +256,32 @@ Known and left as is: every `with_session` call unwraps the keys, also one that 
 import) keeps them open throughout. On Linux and Android the keys stay plain in RAM (Task 14's issue).
 
 Note for Task 9: `let mut vk = Key32::from_bytes([0; 32]); wrapped.open_into(&mut vk)?;` gives the VK for one call.
+
+## Changes (2026-12-25, Task 9 and the review of Tasks 8-9)
+
+Task 9 done: `Unlocked.vk` is a `ProtectedKey32`, opened with `open() -> Box<Key32>` for one call, or once per batch in
+`rebuild` and `catch_up`. Every write opens it before it saves anything. `rebuild` reads the log and opens the key
+before it clears the old state. The key bundles in `keys.rs` are encoded with `cbor::to_secret_vec`.
+
+The independent review found nothing critical or high. Fixed, also outside the files Task 9 lists because these were
+copies of the same keys:
+
+- `lp-sync/src/channel.rs`: the send buffer and the receive buffer are wiped (pairing sends VK and NK through them).
+- `Engine::join` and the survivor join wipe the received keys at once and keep no plain VK during the first sync.
+- `zeroize` feature on `hmac` and `sha2` (hash state derived from the MAC key).
+- The caller's VK is wiped in place right after `Unlocked::load`. Use `zeroize()` there, not `drop(keys.vk)`, which
+  moves the key and leaves its bytes behind.
+- `author_device_added` does everything that can fail before the `DeviceAdded` append, except `write_data`.
+- `survivor_import` measures an op with `cbor::encoded_len` instead of building a plaintext copy.
+
+Timing: no measurable cost from the review fixes (8 alternating runs of both builds: 1.01 s with, 1.02 s without).
+
+For Task 10: `Review.kek` (`survivor.rs`) and `Preview.kek` (`recovery.rs`) stay plain while a review or preview is
+open; store them as `ProtectedKey32`. The `expected` copies in `survivor_import` are not wiped on its error paths, nor
+is `ops` when a `tick()` fails.
+
+For Task 14 (README limits): XChaCha20 (`chacha20` crate, `hchacha`) and HMAC leave some key-derived state on the stack
+that no crate feature wipes; `VaultKeys` is passed by value at unlock and join, which can leave stack copies.
+
+Known and left as is: if `write_data` fails after `DeviceAdded` was appended, the device is listed but got no keys. No
+test makes opening a key fail; those paths were checked by reading only.

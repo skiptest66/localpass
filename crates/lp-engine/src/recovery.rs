@@ -62,7 +62,7 @@ use lp_store::Store;
 use lp_sync::Replica;
 use serde::Serialize;
 use tracing::{info, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::format::{self, LOGICAL_VAULT_FORMAT};
 use crate::generation::{self, Pending, Stage};
@@ -894,7 +894,8 @@ impl Engine {
         let vault_id = VaultId::random()?;
         let sk = SigningKey::generate()?;
         let noise = NoiseKeypair::generate()?;
-        let (vk, nk) = (Key32::random()?, Key32::random()?);
+        let mut vk = Key32::random()?;
+        let nk = Key32::random()?;
         let me = sk.device_id();
         let genesis = create_versioned_roster_op(
             OpVersion::V2,
@@ -1028,6 +1029,7 @@ impl Engine {
                 None => {}
             }
         }
+        vk.zeroize();
         let (replica, session, net) =
             verify_generation(&path, vault_id, me, preview, &ds, replay.unresolved_bases)?;
         Ok(Staged {
@@ -1212,15 +1214,20 @@ fn verify_generation(
     if replica.view().devices().count() != 1 {
         return Err(failed("the roster is not this device's genesis alone"));
     }
-    let VaultKeys { vk, sk, nk, noise } =
-        keys::open_vault_keys(&preview.kek, b"vault", &vault_id, &me, &vault_blob)
-            .map_err(|_| failed("the keys do not open with the password"))?;
+    let mut keys = keys::open_vault_keys(&preview.kek, b"vault", &vault_id, &me, &vault_blob)
+        .map_err(|_| failed("the keys do not open with the password"))?;
     let (net_nk, net_noise) =
         keys::open_net(ds, &vault_id, &me, &net_blob).map_err(|_| failed("the network keys"))?;
-    if net_nk != nk || net_noise.public() != noise.public() {
+    if net_nk != keys.nk || net_noise.public() != keys.noise.public() {
         return Err(failed("the network keys"));
     }
-    let session = Unlocked::load(vk, sk, &replica, OpClock::Logical(LamportClock::new(last)))?;
+    let session = Unlocked::load(
+        &keys.vk,
+        keys.sk,
+        &replica,
+        OpClock::Logical(LamportClock::new(last)),
+    )?;
+    keys.vk.zeroize();
     if session.undecryptable != 0 || session.state.recoveries.len() != 1 {
         return Err(failed("the new vault's ops"));
     }
@@ -1228,7 +1235,7 @@ fn verify_generation(
     if let Some(what) = content_mismatch(&preview.snapshot, &again, unresolved) {
         return Err(failed(&what));
     }
-    Ok((replica, session, (nk, noise)))
+    Ok((replica, session, (keys.nk, keys.noise)))
 }
 
 /// Where the content of two snapshots differs, or `None`: ids, every value in order with its

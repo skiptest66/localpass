@@ -111,6 +111,13 @@ impl ProtectedKey32 {
         }
         Ok(())
     }
+
+    /// The key in a box of its own: only the pointer moves, so no copy is left on the stack.
+    pub fn open(&self) -> Result<Box<Key32>> {
+        let mut out = Box::new(Key32::from_bytes([0; KEY_LEN]));
+        self.open_into(&mut out)?;
+        Ok(out)
+    }
 }
 
 impl fmt::Debug for ProtectedKey32 {
@@ -424,15 +431,17 @@ mod tests {
     fn protected_key_opens_to_the_same_key_every_time() {
         let key = Key32::random().unwrap();
         let protected = ProtectedKey32::new(&key).unwrap();
-        #[cfg(windows)]
-        assert_ne!(&protected.0, key.as_bytes());
         for _ in 0..2 {
             let mut opened = Key32::from_bytes([0; KEY_LEN]);
             protected.open_into(&mut opened).unwrap();
             assert_eq!(opened, key);
+            assert_eq!(*protected.open().unwrap(), key);
         }
+        // Each cipher block on its own: the whole would differ with one block left plain.
         #[cfg(windows)]
-        assert_ne!(&protected.0, key.as_bytes());
+        for (stored, plain) in protected.0.chunks(16).zip(key.as_bytes().chunks(16)) {
+            assert_ne!(stored, plain);
+        }
     }
 
     #[test]

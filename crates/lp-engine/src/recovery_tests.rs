@@ -84,7 +84,7 @@ fn nothing_staged(dir: &Path) {
 fn old_keys(e: &Engine) -> (Key32, Key32, NoisePub, Vec<u8>) {
     let ctx = e.ctx().unwrap();
     let (nk, noise) = ctx.net.lock().unwrap().clone().unwrap();
-    let vk = e.with_session(|s, _| Ok(s.vk.clone())).unwrap();
+    let vk = e.with_session(|s, _| Ok(*s.vk.open()?)).unwrap();
     let salt = ctx
         .replica
         .store()

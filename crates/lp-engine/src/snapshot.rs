@@ -210,8 +210,9 @@ impl Engine {
                 .filter(|l| *l <= MAX_LAMPORT)
                 .ok_or(EngineError::ClockExhausted)?;
 
+            let vk = s.vk.open()?;
             let blob = sealed_archive(
-                &s.vk,
+                &vk,
                 &ctx.vault_id,
                 &ctx.me,
                 ctx.replica.store().meta_get(PROVENANCE_ARCHIVE)?.as_deref(),
@@ -219,7 +220,6 @@ impl Engine {
             )?;
 
             let mut built: Vec<DataOp<LogicalTime>> = Vec::new();
-            let (vk, sk) = (&s.vk, &s.sk);
             let written = ctx.replica.append_local_data_batch(
                 &[
                     (meta::CLOCK_LAMPORT, &last.to_be_bytes()),
@@ -229,8 +229,8 @@ impl Engine {
                     sign_replay(
                         &plan,
                         ctx.vault_id,
-                        vk,
-                        sk,
+                        &vk,
+                        &s.sk,
                         first_seq,
                         first,
                         fail_at,
@@ -238,6 +238,7 @@ impl Engine {
                     )
                 },
             );
+            drop(vk);
             let written = match written {
                 Ok(w) => w,
                 Err(e) => {
@@ -275,7 +276,7 @@ impl Engine {
     pub fn provenance_archive(&self) -> Result<Vec<ProvenanceRecord>> {
         self.with_session(|s, ctx| {
             open_archive(
-                &s.vk,
+                &*s.vk.open()?,
                 &ctx.vault_id,
                 &ctx.me,
                 ctx.replica.store().meta_get(PROVENANCE_ARCHIVE)?.as_deref(),

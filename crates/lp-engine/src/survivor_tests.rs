@@ -152,7 +152,7 @@ async fn a_survivor_reviews_and_imports_its_changes_into_the_recovered_vault() {
     laptop.catch_up().unwrap();
     assert_eq!(laptop.get_item(&same).unwrap().title, "Same");
     let laptop_old = laptop.ctx().unwrap();
-    let laptop_old_vk = laptop.with_session(|s, _| Ok(s.vk.clone())).unwrap();
+    let laptop_old_vk = laptop.with_session(|s, _| Ok(s.vk.open()?)).unwrap();
     let laptop_old_proof = proof_of(&laptop);
 
     // The laptop goes offline and keeps working.

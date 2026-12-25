@@ -34,7 +34,9 @@ use std::time::Duration;
 
 use lp_core::cbor;
 use lp_core::clock::{LamportClock, OpClock, OpTime};
-use lp_core::crypto::{KdfParams, Key32, NoiseKeypair, SigningKey, derive_kek, random_bytes};
+use lp_core::crypto::{
+    KEY_LEN, KdfParams, Key32, NoiseKeypair, SigningKey, derive_kek, random_bytes,
+};
 use lp_core::hlc::{Hlc, HlcClock, now_ms};
 use lp_core::ids::{DeviceId, FolderId, ItemId, VaultId};
 use lp_core::materialize::{ItemState, VaultState};
@@ -51,7 +53,7 @@ use lp_sync::service::{NetKeys, PeerSnapshot, SyncAttempt, SyncConfig, SyncEvent
 use serde::Serialize;
 use tokio::sync::{broadcast, oneshot};
 use tracing::{info, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub use credentials::{
     LoginFill, LoginMatch, PasskeyAssertRequest, PasskeyAssertion, PasskeyCandidate,
@@ -631,7 +633,7 @@ impl Engine {
         format: u32,
         vault_id: VaultId,
         genesis: DeviceId,
-        keys: VaultKeys,
+        mut keys: VaultKeys,
         password: &str,
         device_name: &str,
         initial_ops: &[SignedOp],
@@ -679,7 +681,8 @@ impl Engine {
             OpVersion::V1 => OpClock::Legacy(HlcClock::new(Hlc::default())),
             OpVersion::V2 => OpClock::Logical(LamportClock::new(0)),
         };
-        let session = Unlocked::load(keys.vk, keys.sk, &replica, clock)?;
+        let session = Unlocked::load(&keys.vk, keys.sk, &replica, clock)?;
+        keys.vk.zeroize();
         {
             let mut guard = self.session();
             *guard = Some(session);
@@ -791,7 +794,7 @@ impl Engine {
 
     /// `quick`: the keys came from quick unlock, which the unlock policy is checked for again
     /// under the session lock.
-    fn finish_unlock(&self, ctx: &Arc<VaultCtx>, keys: VaultKeys, quick: bool) -> Result<()> {
+    fn finish_unlock(&self, ctx: &Arc<VaultCtx>, mut keys: VaultKeys, quick: bool) -> Result<()> {
         // A replaced vault gets no session.
         if ctx.phase.load(Ordering::SeqCst) == PHASE_RETIRED {
             return Err(EngineError::VaultReplaced);
@@ -807,7 +810,8 @@ impl Engine {
             }
         }
         let clock = load_clock(ctx)?;
-        let session = Unlocked::load(keys.vk, keys.sk, &ctx.replica, clock)?;
+        let session = Unlocked::load(&keys.vk, keys.sk, &ctx.replica, clock)?;
+        keys.vk.zeroize();
         {
             let mut guard = self.session();
             if !self.is_active(ctx) {
@@ -897,12 +901,13 @@ impl Engine {
                 .expect("net")
                 .clone()
                 .ok_or(EngineError::Locked)?;
-            let keys = VaultKeys {
-                vk: s.vk.clone(),
+            let mut keys = VaultKeys {
+                vk: Key32::from_bytes([0; KEY_LEN]),
                 sk: SigningKey::from_bytes(&s.sk.to_bytes()),
                 nk,
                 noise,
             };
+            s.vk.open_into(&mut keys.vk)?;
             let blob = keys::seal_vault_keys(quick_key, b"quick", &ctx.vault_id, &keys)?;
             ctx.replica.store().meta_set(meta::KEYS_QUICK, &blob)?;
             Ok(())
@@ -1008,6 +1013,7 @@ impl Engine {
     ) -> Result<()> {
         // Every public write checks first; this is the backstop before any op is signed.
         ctx.check_writable()?;
+        let vk = s.vk.open()?;
         // Format 2: the Lamport value is stored before the op that uses it, so after a crash
         // the clock never hands it out again (the op, if it was written, also carries it).
         if let Some(OpTime::Logical(t)) = op.time() {
@@ -1016,7 +1022,7 @@ impl Engine {
                 .meta_set(meta::CLOCK_LAMPORT, &t.lamport.to_be_bytes())?;
         }
         let build =
-            |seq| create_versioned_data_op(ctx.op_version, ctx.vault_id, &s.vk, &s.sk, seq, op);
+            |seq| create_versioned_data_op(ctx.op_version, ctx.vault_id, &vk, &s.sk, seq, op);
         let seq = if local_meta.is_empty() {
             ctx.replica.append_local(build)?.seq()
         } else {
@@ -1025,6 +1031,7 @@ impl Engine {
                 .append_local_data_batch(local_meta, |seq| Ok(vec![build(seq)?]))?;
             signed[0].seq()
         };
+        drop(vk);
         s.state.apply(ctx.me, seq, op)?;
         s.applied.insert(ctx.me, seq);
         Ok(())
@@ -1796,10 +1803,19 @@ impl Engine {
                 keys: req.keys.clone(),
                 added_ms: now_ms(),
             };
+            // Before the `DeviceAdded` append. After it only `write_data` can still fail: then the
+            // device is added but gets no keys.
+            let vk = s.vk.open()?;
+            let (nk, _) = ctx
+                .net
+                .lock()
+                .expect("net")
+                .clone()
+                .ok_or(EngineError::SyncNotRunning)?;
+            let hlc = s.tick()?;
             let added = ctx.replica.append_local(|seq| {
                 create_versioned_roster_op(ctx.op_version, ctx.vault_id, &s.sk, seq, &op)
             })?;
-            let hlc = s.tick()?;
             Self::write_data(
                 s,
                 ctx,
@@ -1811,17 +1827,11 @@ impl Engine {
                 },
             )?;
             proof.push(added);
-            let (nk, _) = ctx
-                .net
-                .lock()
-                .expect("net")
-                .clone()
-                .ok_or(EngineError::SyncNotRunning)?;
             Ok(JoinAccept {
                 vault_id: ctx.vault_id,
                 genesis,
                 proof,
-                vk: s.vk.as_bytes().to_vec(),
+                vk: vk.as_bytes().to_vec(),
                 nk: nk.as_bytes().to_vec(),
                 inviter: ctx.me,
                 inviter_addrs,
@@ -1858,7 +1868,7 @@ impl Engine {
         }
         let sk = SigningKey::generate()?;
         let noise = NoiseKeypair::generate()?;
-        let accept = pairing::join_via(
+        let mut accept = pairing::join_via(
             &addrs,
             &code,
             &sk,
@@ -1874,6 +1884,8 @@ impl Engine {
             noise,
             sk,
         };
+        accept.vk.zeroize();
+        accept.nk.zeroize();
         let mut proof = vec![accept.genesis.clone()];
         proof.extend(accept.proof.iter().cloned());
         let mut dial: Vec<SocketAddr> = accept

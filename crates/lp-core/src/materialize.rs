@@ -241,8 +241,9 @@ pub struct VaultState {
 #[cfg(any(test, feature = "test-utils"))]
 impl Default for VaultState {
     fn default() -> Self {
-        // MemSealer::new fails only if the OS RNG fails; nothing safe can run without it.
-        Self::new().expect("OS random number generator unavailable")
+        // Fails only if the OS cannot give random bytes or protect the keys; nothing safe can
+        // run without either.
+        Self::new().expect("sealing keys")
     }
 }
 
@@ -310,8 +311,8 @@ impl VaultState {
 
     /// Applies one op. Idempotent and order-independent.
     ///
-    /// Fails only if sealing a secret fails (the OS random number generator); the op is then
-    /// half applied, and applying it again finishes it.
+    /// Fails only if sealing a secret fails (the OS random number generator, or opening the
+    /// protected sealing keys); the op is then half applied, and applying it again finishes it.
     pub fn apply<T: Copy + Into<OpTime>>(
         &mut self,
         author: DeviceId,

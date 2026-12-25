@@ -8,15 +8,18 @@ Done:
   committed as a67c5db (not pushed). What was fixed and what was left as is: plan, "Changes (2026-12-24)".
 - 2026-12-25: Task 8 (Windows `ProtectedKey32` for the sealer keys, one unwrap per batch) done, checked by the main
   session, committed on top of a67c5db (not pushed). Details and differences: plan, "Changes (2026-12-25)".
-- Checks after the last code change (Task 8): `scripts/verify`, `cargo test -p lp-broker` and
-  `cargo clippy -p lp-core --target aarch64-linux-android -- -D warnings` pass (run by the main session).
-  `app/`: `bun run build` and `bun test` (55) passed on 2026-12-24, not re-run (no change there). Not run: browser e2e, Android, device checks.
-- Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): 170-178 ms plain,
-  920-946 ms sealed after Task 8 (774-866 before it). Baseline for Task 9.
+- 2026-12-25: Task 9 (`Unlocked.vk` wrapped) and the fixes from the independent review of Tasks 8-9 (nothing critical or
+  high) done, checked by the main session, committed on top of a0e8542 (not pushed). Session B is complete.
+- Checks after the last code change: all steps of `scripts/verify` (740 Rust and 523 extension tests),
+  `cargo test -p lp-broker` (144) and `cargo clippy -p lp-core --target aarch64-linux-android -- -D warnings` pass (run by
+  the main session). `app/`: `bun run build` and `bun test` (55) passed on 2026-12-24, not re-run (no change there).
+  Not run: browser e2e, Android and Linux builds, CI, device checks.
+- Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): about 200 ms plain, 1.0 s
+  sealed on a loaded machine; 170-178 and 920-946 ms on a quieter one. Compare builds only in alternating runs: low
+  memory (WSL) once tripled the numbers.
 In progress: nothing half-done.
-Next step: Task 9 (`Unlocked.vk` becomes a `ProtectedKey32`): read the
-  plan's Task 9, the `keys.rs` note in "Changes (2026-12-24)" and the note in "Changes (2026-12-25)", brief one Opus
-  agent, check the diff, re-run verify. Then a fresh review of 8-9, and Session C (Tasks 10-14).
+Next step: Session C, Task 10 (plaintext outside `VaultState`): read the plan's
+  Task 10 and "For Task 10" in its last "Changes" section, brief one Opus agent, check the diff, re-run the checks.
 Waiting on: owner device checks for 0.4.1 (below).
 Do not commit `audit/localpass-phase9-windows/` or its zip (transfer copy from 2026-11-19).
 Verify: scripts/verify && cargo test -p lp-broker && (cd app && bun run build && bun test)

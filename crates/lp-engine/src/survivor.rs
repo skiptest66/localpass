@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use data_encoding::HEXLOWER;
 use lp_core::cbor;
 use lp_core::clock::{LamportClock, OpClock, OpTime};
-use lp_core::crypto::{Key32, NoiseKeypair, SigningKey, derive_kek, random_bytes};
+use lp_core::crypto::{Key32, NoiseKeypair, ProtectedKey32, SigningKey, derive_kek, random_bytes};
 use lp_core::hlc::now_ms;
 use lp_core::ids::{DeviceId, FolderId, ItemId, VaultId};
 use lp_core::materialize::{FieldEntry, ItemState, Stamp, VaultState};
@@ -531,7 +531,7 @@ impl Engine {
         // Pair with fresh keys (format 2) and write the joined vault into generation N.
         let sk = SigningKey::generate()?;
         let noise = NoiseKeypair::generate()?;
-        let accept = pairing::join_via(
+        let mut accept = pairing::join_via(
             addrs,
             code,
             &sk,
@@ -546,12 +546,14 @@ impl Engine {
                 "this device already belongs to that vault".into(),
             ));
         }
-        let new_keys = VaultKeys {
+        let mut new_keys = VaultKeys {
             vk: Key32::from_slice(&accept.vk)?,
             nk: Key32::from_slice(&accept.nk)?,
             noise,
             sk,
         };
+        accept.vk.zeroize();
+        accept.nk.zeroize();
         let new_me = new_keys.sk.device_id();
         let genesis = accept.genesis.author();
         review.genesis = genesis;
@@ -572,6 +574,9 @@ impl Engine {
                 join_proof: Some(&proof),
             },
         )?;
+        // The first sync below can take long and does not need it.
+        let vk = ProtectedKey32::new(&new_keys.vk)?;
+        new_keys.vk.zeroize();
         let replica = Arc::new(Replica::open(
             handle,
             accept.vault_id,
@@ -647,7 +652,7 @@ impl Engine {
 
         // The new vault's state, with its keys (no extra Argon2: the pairing handed them over).
         let side_session = Unlocked::load(
-            new_keys.vk.clone(),
+            &*vk.open()?,
             SigningKey::from_bytes(&new_keys.sk.to_bytes()),
             &replica,
             OpClock::Logical(LamportClock::new(0)),
@@ -940,7 +945,7 @@ impl Engine {
                 hlc: side.session.tick()?,
                 fields,
             };
-            if cbor::to_vec(&whole)?.len() <= MAX_DATA_OP_LEN {
+            if cbor::encoded_len(&whole)? <= MAX_DATA_OP_LEN {
                 ops.push(whole);
                 continue;
             }
@@ -979,27 +984,29 @@ impl Engine {
             })
             .max()
             .unwrap_or(0);
-        let (vk, sk) = (&side.session.vk, &side.session.sk);
-        let written = n.replica.append_local_data_batch(
-            &[(meta::CLOCK_LAMPORT, &last.to_be_bytes())],
-            |first| {
-                ops.iter()
-                    .enumerate()
-                    .map(|(i, op)| {
-                        create_versioned_data_op(
-                            OpVersion::V2,
-                            n.vault_id,
-                            vk,
-                            sk,
-                            first + i as u64,
-                            op,
-                        )
-                    })
-                    .collect()
-            },
-        );
+        // Not `?` on the key: `ops` is wiped first on every path.
+        let written = side.session.vk.open().map(|vk| {
+            n.replica.append_local_data_batch(
+                &[(meta::CLOCK_LAMPORT, &last.to_be_bytes())],
+                |first| {
+                    ops.iter()
+                        .enumerate()
+                        .map(|(i, op)| {
+                            create_versioned_data_op(
+                                OpVersion::V2,
+                                n.vault_id,
+                                &vk,
+                                &side.session.sk,
+                                first + i as u64,
+                                op,
+                            )
+                        })
+                        .collect()
+                },
+            )
+        });
         wipe_data_ops(&mut ops);
-        written?;
+        written??;
         self.stop_at(Step::BeforeVerify)?;
 
         // Verify N from disk with a new connection.
@@ -1205,15 +1212,20 @@ fn verify_joined(
     if !replica.view().is_active(&me) {
         return Err(failed("this device is not a member"));
     }
-    let VaultKeys { vk, sk, nk, noise } =
-        keys::open_vault_keys(kek, b"vault", &vault_id, &me, &vault_blob)
-            .map_err(|_| failed("the keys do not open with the password"))?;
+    let mut keys = keys::open_vault_keys(kek, b"vault", &vault_id, &me, &vault_blob)
+        .map_err(|_| failed("the keys do not open with the password"))?;
     let (net_nk, net_noise) =
         keys::open_net(ds, &vault_id, &me, &net_blob).map_err(|_| failed("the network keys"))?;
-    if net_nk != nk || net_noise.public() != noise.public() {
+    if net_nk != keys.nk || net_noise.public() != keys.noise.public() {
         return Err(failed("the network keys"));
     }
-    let session = Unlocked::load(vk, sk, &replica, OpClock::Logical(LamportClock::new(last)))?;
+    let session = Unlocked::load(
+        &keys.vk,
+        keys.sk,
+        &replica,
+        OpClock::Logical(LamportClock::new(last)),
+    )?;
+    keys.vk.zeroize();
     if session.undecryptable != 0 {
         return Err(failed("the new vault's ops"));
     }
@@ -1238,7 +1250,7 @@ fn verify_joined(
     if rejoin && !session.state.rejoins.keys().any(|r| r.author == me) {
         return Err(failed("the rejoin record"));
     }
-    Ok((replica, session, (nk, noise)))
+    Ok((replica, session, (keys.nk, keys.noise)))
 }
 
 // ---- the review itself (pure) ----

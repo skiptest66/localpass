@@ -984,6 +984,22 @@ fn sealing_keys_are_open_only_during_a_session_call() {
     assert!(!open_now());
 }
 
+#[test]
+fn the_session_keeps_the_vault_key_protected() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = fresh(dir.path());
+    let ctx = e.ctx().unwrap();
+    let (salt, params, blob) = unlock_meta(&ctx).unwrap();
+    let kek = derive_kek("fresh master pw", &salt, params).unwrap();
+    let on_disk = keys::open_vault_keys(&kek, b"vault", &ctx.vault_id, &ctx.me, &blob).unwrap();
+    e.with_session(|s, _| {
+        assert_eq!(*s.vk.open()?, on_disk.vk);
+        assert_eq!(format!("{:?}", s.vk), "ProtectedKey32(<redacted>)");
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Cost of sealing: materializes 5,000 items x 20 ops (two secret-class fields each) into a
 /// fresh state, with the fields sealed and with the same values under keys that stay plain.
 /// Signature checks and op decryption of a real unlock are the same in both and not measured.
