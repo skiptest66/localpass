@@ -233,7 +233,11 @@ async fn phone_home_work_story() {
     assert_eq!(titles(&home), ["Bank", "Gmail"]);
 
     // --- Day 2, work: the home laptop is away; the phone pairs the work laptop.
-    home.stop_sync();
+    // Wait for running sessions: one that ends after the work laptop joined would tell home of it.
+    assert!(
+        home.stop_sync_and_wait_for_tests(Duration::from_secs(10))
+            .await
+    );
     let invite = phone.invite_start().unwrap();
     let work = engine(wd.path());
     work.join(
@@ -285,8 +289,14 @@ async fn phone_home_work_story() {
 
     // --- Concurrent edits on both laptops resolve the same way everywhere.
     let gmail = find(&home, "Gmail");
+    // Sync is off between the edits: a session would deliver the first before the second is made.
+    assert!(
+        home.stop_sync_and_wait_for_tests(Duration::from_secs(10))
+            .await
+    );
     update_password(&home, &gmail, "gmail-home");
     update_password(&work, &gmail, "gmail-work");
+    home.start_sync().await.unwrap();
     home.sync_with(addr(&work).parse().unwrap(), false)
         .await
         .unwrap();
@@ -486,8 +496,15 @@ async fn format_2_devices_pair_edit_and_converge() {
     }
 
     // Concurrent edits of the same field: both sides converge on one value and flag the other.
+    // Sync is off between the edits: a session would deliver the first before the second is made.
+    assert!(
+        phone
+            .stop_sync_and_wait_for_tests(Duration::from_secs(10))
+            .await
+    );
     update_password(&phone, &shared, "phone-concurrent");
     update_password(&laptop, &shared, "laptop-concurrent");
+    phone.start_sync().await.unwrap();
     sync(&phone, &laptop).await;
     sync(&laptop, &phone).await;
     let (pv, lv) = (

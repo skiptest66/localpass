@@ -2094,6 +2094,14 @@ impl Engine {
         }
     }
 
+    /// Tests only: [`Engine::stop_sync`], then waits as `shut_down_service_and_wait` does.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn stop_sync_and_wait_for_tests(&self, limit: Duration) -> bool {
+        self.inner.sync_wanted.store(false, Ordering::SeqCst);
+        self.shut_down_service_and_wait(limit).await
+    }
+
     /// Syncs with every reachable peer now and waits.
     pub async fn sync_now(&self) -> Result<Vec<SyncAttempt>> {
         self.ensure_sync_allowed()?;

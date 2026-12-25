@@ -20,15 +20,23 @@ Done:
   committed on top of 7a0d293. Details: plan, "Changes (2026-12-25, Task 13)".
 - Checks after the last code change (Task 13, by the main session): `app/` `bun run build` and `bun test` (57), extension
   type-check and tests (523), `e2e/app-recovery.ts` and `e2e/app-pairing.ts` pass. No Rust change since the main
-  session's `scripts/verify` of Task 12 (751 Rust tests, 6 ignored), so the Rust tests were not re-run. The Linux
-  branch and test of Task 12 were not compiled for Linux. Not run: browser e2e
-  (`e2e/run.ts` is worth running, the helper's relay changed; it temporarily changes the real Chrome registry entry and
-  restores it), release, Android and Linux builds, CI, device checks.
+  session's `scripts/verify` of Task 12 (751 Rust tests, 6 ignored), so the Rust tests were not re-run. Not run: CI on the
+  new commits, Android builds, the Windows and Android device checks. Linux: done, see "Results of the Linux session".
 - Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): about 200 ms plain, 1.0 s
   sealed on a loaded machine; 170-178 and 920-946 ms on a quieter one. Compare builds only in alternating runs: low
   memory (WSL) once tripled the numbers.
-In progress: nothing half-done. Tasks 0-13 were pushed to `0.4.1` on 2026-12-25 (look at CI on PR #9).
-Next step: the Linux session is done (results below). Next is Task 14 and a fresh, read-only review of Tasks 10-14. For Task 14 see also "For Task 14" in the plan's changes.
+In progress: nothing half-done. Not pushed: 56a3bb0, a0f1265 and the commit with this note (push only when the owner asks; then
+  look at CI on PR #9).
+Next step: Task 14, in a fresh chat (the owner says "start Task 14"). It changes only `README.md`, "Security notes and limits":
+1. Read the plan's "Task 14" and the four "For Task 14" notes: `rg -n "Task 14" docs/plans/2026-12-21-sealed-secret-fields.md`.
+   Read the README section first: correct what it already says, do not repeat it. Keep it short and for users.
+2. Differs from the task text: Linux release builds do not disable core dumps, they keep the memory out of them
+   (`coredump_filter` 0; measured 2026-12-25: registers and the kernel's vdso pages stay).
+3. An agent writes the text (owner's agent rule below; the plan's "[haiku]" is older); the main session checks each claim against
+   the code.
+4. Show the owner the text of the GitHub issue "Protect the in-RAM sealing key and vault key on Linux and Android" and create it
+   with `gh issue create` only after their OK. Link it here.
+5. Then a fresh, read-only review of Tasks 10-14 (commits e0c4d04^..HEAD), a0f1265 (pairing fix in lp-sync, outside the plan) included.
 Running the checks: the cargo steps in one sequence, with the extension type-check and tests beside them; `seal_timing`
   alone afterwards. Never two cargo builds at once: memory is short on this machine (WSL).
 Waiting on: owner device checks for 0.4.1 (below). Owner: turn "start at login" on again in the installed LocalPass.
@@ -46,28 +54,15 @@ on merge):
   unlock, #4 reboot / Fast Startup / sign-out / Win+L setting / "Lock and require password" / in-memory mode;
   Android clippy for aarch64, fingerprint + reboot/screen-off password, `e2e/android.ts`. The Linux ones are done (below). Then set plan statuses in docs/plans/README.md.
 - Owner to review decisions 0002 (quick-unlock password rules) and 0003 (notes sealed, out of search; draft).
-Linux session on the owner's CachyOS laptop (after the push), in this order:
-1. `git switch 0.4.1 && git pull`
-2. `scripts/verify`, then `cd app && bun install && bun run build && bun test`
-3. Core dump comparison: a small C program with a marker string on its heap that aborts, once with the default filter
-   and once after writing 0 to `/proc/self/coredump_filter`; count the marker with grep in `coredumpctl dump`.
-4. A release build, started with the owner's OK: `cat /proc/$(pidof localpass)/coredump_filter` shows 00000000, for the
-   app and for its WebKitWebProcess children.
-5. "Scan QR on screen" (the owner clicks the picker).
-6. Lock and auto-lock return to the unlock screen with one reload, and a hidden window stays hidden.
-7. `cd extension && bun install`, then `cargo build -p lp-broker --examples && bun run build --e2e && bun run e2e/run.ts`
-   and `bun run e2e/passkeys.ts` (on Linux they use a throwaway home and profile).
-8. Owner: Devices hide/unhide, and Cancel on a Brave Origin unlock.
 Results of the Linux session (2026-12-25, CachyOS, at dbffa9d; built in `target/linux-checks`, because the owner's running app
 and Brave Origin use `target/debug/localpass`):
-- 1 up to date. 3 pass: marker found once with the default filter, 0 times with filter 0 (registers and vdso pages stay).
-- 2: `scripts/verify` FAILED at one lp-engine test (flake below). Each step passed when run on its own afterwards: Rust 630
-  passed, 5 ignored; extension type-check and tests 518 passed, 5 skipped; app build and tests 48 passed, 9 skipped.
-- 6 pass: lock and auto-lock (1 min), window hidden and shown: one reload each, the unlock screen, window state kept.
-- 7 pass with Brave Origin: `run.ts` 85 ok, `passkeys.ts` 33 ok.
-- 4 pass: the release build, its WebKitNetworkProcess and WebKitWebProcess all show 00000000.
-- 5 pass (owner, release build): "Scan QR on screen" works; no screenshot file was left.
-- 8 pass (owner): Devices hide/unhide (release build); Cancel and Esc on a Brave Origin unlock (debug build, throwaway
+- Core dump of a small C program: heap marker found once with the default filter, 0 times with filter 0.
+- `scripts/verify`, app build and tests pass (Rust 630, extension 518, app 48), after the test fixes below.
+- Lock and auto-lock (1 min), window hidden and shown: one reload each, the unlock screen, window state kept.
+- Browser e2e with Brave Origin: `run.ts` 85 ok, `passkeys.ts` 33 ok.
+- Task 12: the release build, its WebKitNetworkProcess and WebKitWebProcess all show 00000000.
+- Owner, release build: "Scan QR on screen" works; no screenshot file was left.
+- Owner: Devices hide/unhide (release build); Cancel and Esc on a Brave Origin unlock (debug build, throwaway
   browser profile): cancelled, vault locked, window hidden again, a later unlock fills nothing.
 - Test profiles, vaults and keyring entries were removed. `target/linux-checks` (8.6 GB) is kept for the next run.
 Rules from the owner:
@@ -83,7 +78,12 @@ Fixed 2026-12-25 (lp-sync `service.rs`): an old pairing attempt that ended close
   the new device was dropped (flaky `approving_a_join_needs_a_grant_for_that_request_in_that_session`: 23 of 1200 runs, 24 at a
   time; 0 of 1200 after the fix). Invites now have an id; an attempt closes and counts wrong codes only for its own. Same for an
   expired invite and the mDNS advertisement (that part has no test: mDNS is off in tests). `scripts/verify` passes.
-Open flake, not looked into: `phone_home_work_story` line 263 in `crates/lp-engine/tests/scenario.rs` (home already lists "Work Laptop").
+Fixed 2026-12-25 (test races in `crates/lp-engine/tests/scenario.rs`): `phone_home_work_story` failed 30 of 2604 runs (24 at a
+  time) because `stop_sync()` does not wait for a running session, and once because sync ran between the "concurrent" edits.
+  It and `format_2_devices_pair_edit_and_converge` now use `Engine::stop_sync_and_wait_for_tests` (behind `test-utils`): 0 of 3785
+  and 0 of 2600 runs failed, `scripts/verify` passes. In tests, use it whenever a device must really be offline.
+On the CachyOS laptop always build with `CARGO_TARGET_DIR=$PWD/target/linux-checks`: the owner's real app autostarts from
+  `target/debug/localpass`. Run the app there only with a test profile and its own `XDG_DATA_HOME`.
 Gotcha: copies of this repo that share a CARGO_TARGET_DIR also share test binaries: touch the sources before each build.
 Flake seen once (2026-12-25): one extension test of 523, name not recorded, while cargo was compiling beside it; six more
   runs passed (three of them at the same time). Keep the whole output of `bun run test`, so the next one has a name.
