@@ -3,17 +3,53 @@
 
 use std::fmt;
 use std::ops::Deref;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use crate::crypto::{self, Key32};
+use crate::crypto::{self, KEY_LEN, Key32, ProtectedKey32};
 use crate::ids::ItemId;
 use crate::model::{FieldValue, keys};
 use crate::{Result, cbor};
 
 /// A clone shares the keys, so it opens what the original sealed.
 #[derive(Clone)]
-pub struct MemSealer {
+pub struct MemSealer(Arc<Mutex<SealerKeys>>);
+
+struct SealerKeys {
+    enc: ProtectedKey32,
+    mac: ProtectedKey32,
+    /// The unprotected keys while someone uses them, so a batch unprotects them once.
+    open: Weak<OpenKeys>,
+}
+
+/// The unprotected keys; wiped when the last user drops them.
+struct OpenKeys {
     enc: Key32,
     mac: Key32,
+}
+
+impl OpenKeys {
+    /// Allocated before the keys are written, so they never move.
+    fn fill(write: impl FnOnce(&mut Self) -> Result<()>) -> Result<Arc<Self>> {
+        let mut keys = Arc::new(Self {
+            enc: Key32::from_bytes([0; KEY_LEN]),
+            mac: Key32::from_bytes([0; KEY_LEN]),
+        });
+        write(Arc::get_mut(&mut keys).expect("not shared yet"))?;
+        Ok(keys)
+    }
+
+    fn tag(&self, key: &str, cbor: &[u8]) -> [u8; 16] {
+        let full = crypto::hmac_sha256(self.mac.as_bytes(), &[key.as_bytes(), &[0], cbor]);
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&full[..16]);
+        tag
+    }
+}
+
+/// Keeps a state's sealing keys unprotected while it lives, for work on many values.
+#[must_use = "the keys are closed again as soon as this is dropped"]
+pub struct KeysOpen {
+    _keys: Arc<OpenKeys>,
 }
 
 impl fmt::Debug for MemSealer {
@@ -90,17 +126,44 @@ fn aad(item: &ItemId, key: &str) -> Vec<u8> {
 
 impl MemSealer {
     pub fn new() -> Result<Self> {
-        Ok(Self {
-            enc: Key32::random()?,
-            mac: Key32::random()?,
+        let keys = OpenKeys::fill(|k| {
+            crypto::fill_random(&mut k.enc.0)?;
+            crypto::fill_random(&mut k.mac.0)
+        })?;
+        Ok(Self(Arc::new(Mutex::new(SealerKeys {
+            enc: ProtectedKey32::new(&keys.enc)?,
+            mac: ProtectedKey32::new(&keys.mac)?,
+            open: Weak::new(),
+        }))))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SealerKeys> {
+        // No panic can leave the keys half changed, so a poisoned lock is still good.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn keys(&self) -> Result<Arc<OpenKeys>> {
+        let mut stored = self.lock();
+        if let Some(open) = stored.open.upgrade() {
+            return Ok(open);
+        }
+        let open = OpenKeys::fill(|k| {
+            stored.enc.open_into(&mut k.enc)?;
+            stored.mac.open_into(&mut k.mac)
+        })?;
+        stored.open = Arc::downgrade(&open);
+        Ok(open)
+    }
+
+    pub fn open_keys(&self) -> Result<KeysOpen> {
+        Ok(KeysOpen {
+            _keys: self.keys()?,
         })
     }
 
-    fn tag_of_cbor(&self, key: &str, cbor: &[u8]) -> [u8; 16] {
-        let full = crypto::hmac_sha256(self.mac.as_bytes(), &[key.as_bytes(), &[0], cbor]);
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(&full[..16]);
-        tag
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn keys_are_open(&self) -> bool {
+        self.lock().open.strong_count() > 0
     }
 
     pub fn store(&self, item: &ItemId, key: &str, value: &FieldValue) -> Result<StoredValue> {
@@ -112,7 +175,8 @@ impl MemSealer {
             return Ok(StoredValue::Plain(value.clone()));
         }
         let cbor = cbor::to_secret_vec(value)?;
-        let ct = crypto::seal(&self.enc, &aad(item, key), &cbor)?.into_boxed_slice();
+        let keys = self.keys()?;
+        let ct = crypto::seal(&keys.enc, &aad(item, key), &cbor)?.into_boxed_slice();
         let hint = match value {
             FieldValue::Text(s) if key == keys::CARD_NUMBER => {
                 let start = s.char_indices().rev().nth(3).map_or(0, |(i, _)| i);
@@ -122,7 +186,7 @@ impl MemSealer {
         };
         Ok(StoredValue::Sealed(Sealed {
             ct,
-            tag: self.tag_of_cbor(key, &cbor),
+            tag: keys.tag(key, &cbor),
             hint,
         }))
     }
@@ -131,7 +195,7 @@ impl MemSealer {
         match stored {
             StoredValue::Plain(v) => Ok(Revealed(v.clone())),
             StoredValue::Sealed(s) => {
-                let cbor = crypto::open(&self.enc, &aad(item, key), &s.ct)?;
+                let cbor = crypto::open(&self.keys()?.enc, &aad(item, key), &s.ct)?;
                 cbor::from_slice(&cbor).map(Revealed)
             }
         }
@@ -147,7 +211,7 @@ impl MemSealer {
 
     /// The tag a value would get under `key`, to compare a candidate with a stored value.
     pub fn tag_of(&self, key: &str, value: &FieldValue) -> Result<[u8; 16]> {
-        Ok(self.tag_of_cbor(key, &cbor::to_secret_vec(value)?))
+        Ok(self.keys()?.tag(key, &cbor::to_secret_vec(value)?))
     }
 
     pub fn same(a: &StoredValue, b: &StoredValue) -> bool {
@@ -192,6 +256,49 @@ mod tests {
             assert!(matches!(stored, StoredValue::Sealed(_)), "{key}");
             assert_eq!(*s.open(&id, key, &stored).unwrap(), value);
         }
+    }
+
+    #[test]
+    fn values_open_with_and_without_open_keys_and_in_a_clone() {
+        let s = MemSealer::new().unwrap();
+        let id = ItemId::random().unwrap();
+        let value = text("pw");
+        let alone = s.store(&id, keys::PASSWORD, &value).unwrap();
+        assert!(!s.keys_are_open());
+        let batched = {
+            let _keys = s.open_keys().unwrap();
+            assert_eq!(*s.open(&id, keys::PASSWORD, &alone).unwrap(), value);
+            s.store(&id, keys::PASSWORD, &value).unwrap()
+        };
+        assert!(!s.keys_are_open());
+        assert_eq!(*s.open(&id, keys::PASSWORD, &batched).unwrap(), value);
+        assert!(MemSealer::same(&alone, &batched));
+        assert_eq!(*s.clone().open(&id, keys::PASSWORD, &alone).unwrap(), value);
+    }
+
+    #[test]
+    fn a_batch_opens_the_keys_once_and_always_closes_them() {
+        let s = MemSealer::new().unwrap();
+        let outer = s.open_keys().unwrap();
+        let inner = s.clone().open_keys().unwrap();
+        assert!(Arc::ptr_eq(&s.keys().unwrap(), &s.keys().unwrap()));
+        assert!(Arc::ptr_eq(&outer._keys, &inner._keys));
+        drop(outer);
+        assert!(s.keys_are_open());
+        drop(inner);
+        assert!(s.lock().open.upgrade().is_none());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _keys = s.open_keys().unwrap();
+            let _stored = s.lock();
+            panic!("inside a batch, with the lock held");
+        }));
+        assert!(panicked.is_err());
+        assert!(s.0.is_poisoned());
+        assert!(!s.keys_are_open());
+        let id = ItemId::random().unwrap();
+        let stored = s.store(&id, keys::PASSWORD, &text("pw")).unwrap();
+        assert_eq!(*s.open(&id, keys::PASSWORD, &stored).unwrap(), text("pw"));
     }
 
     #[test]

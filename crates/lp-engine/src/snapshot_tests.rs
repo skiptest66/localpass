@@ -967,6 +967,23 @@ async fn an_op_that_failed_to_seal_is_applied_by_the_next_catch_up() {
     assert_eq!(*password, "after-failure");
 }
 
+#[test]
+fn sealing_keys_are_open_only_during_a_session_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = fresh(dir.path());
+    let id = e.save_item(&login("Site", "pw")).unwrap();
+    let open_now = || e.session().as_ref().unwrap().state.keys_are_open();
+    assert!(!open_now());
+    let failed = e.with_session(|s, _| {
+        assert!(s.state.keys_are_open());
+        Err::<(), _>(EngineError::Locked)
+    });
+    assert!(failed.is_err());
+    assert!(!open_now());
+    assert_eq!(*e.field_secret(&id, "password").unwrap(), "pw");
+    assert!(!open_now());
+}
+
 /// Cost of sealing: materializes 5,000 items x 20 ops (two secret-class fields each) into a
 /// fresh state, with the fields sealed and with the same values under keys that stay plain.
 /// Signature checks and op decryption of a real unlock are the same in both and not measured.
@@ -981,6 +998,8 @@ fn seal_timing() {
     let time = |keys: [&str; 2]| {
         let mut state = lp_core::materialize::VaultState::new().unwrap();
         let start = std::time::Instant::now();
+        // As `Unlocked::rebuild` does; without it every value opens the sealing keys.
+        let _keys = state.open_keys().unwrap();
         let mut seq = 0;
         for round in 0..20u64 {
             for item in &ids {

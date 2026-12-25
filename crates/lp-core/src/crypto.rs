@@ -1,5 +1,5 @@
 //! Cryptographic building blocks. Everything here is pure Rust so the same
-//! code compiles for Windows and Android.
+//! code compiles for Windows and Android; only [`ProtectedKey32`] calls the OS.
 
 use std::fmt;
 
@@ -23,7 +23,7 @@ pub const TAG_LEN: usize = 16;
 
 /// A 256-bit secret key, wiped from memory on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
-pub struct Key32([u8; KEY_LEN]);
+pub struct Key32(pub(crate) [u8; KEY_LEN]);
 
 impl Key32 {
     pub fn random() -> Result<Self> {
@@ -52,6 +52,73 @@ impl fmt::Debug for Key32 {
     }
 }
 
+/// A key at rest in RAM. On Windows it is stored only encrypted by the OS under a key of this
+/// process (`CryptProtectMemory`); elsewhere it is stored as it is. Wiped on drop.
+#[derive(ZeroizeOnDrop)]
+pub struct ProtectedKey32([u8; KEY_LEN]);
+
+#[cfg(windows)]
+const _: () = assert!(
+    (KEY_LEN as u32)
+        .is_multiple_of(windows_sys::Win32::Security::Cryptography::CRYPTPROTECTMEMORY_BLOCK_SIZE)
+);
+
+impl ProtectedKey32 {
+    pub fn new(key: &Key32) -> Result<Self> {
+        let mut out = Self([0; KEY_LEN]);
+        out.0.copy_from_slice(key.as_bytes());
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Security::Cryptography::{
+                CRYPTPROTECTMEMORY_SAME_PROCESS, CryptProtectMemory,
+            };
+            // SAFETY: the pointer and length describe `out.0`, which is exclusively ours; the
+            // length is a multiple of the block size (asserted above).
+            let ok = unsafe {
+                CryptProtectMemory(
+                    out.0.as_mut_ptr().cast(),
+                    KEY_LEN as u32,
+                    CRYPTPROTECTMEMORY_SAME_PROCESS,
+                )
+            };
+            if ok == 0 {
+                return Err(CoreError::Encrypt);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes the key into `out`, its final place: returning it would leave copies on the stack.
+    /// The stored bytes stay protected. On an error `out` holds no usable key.
+    pub fn open_into(&self, out: &mut Key32) -> Result<()> {
+        out.0.copy_from_slice(&self.0);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Security::Cryptography::{
+                CRYPTPROTECTMEMORY_SAME_PROCESS, CryptUnprotectMemory,
+            };
+            // SAFETY: as in `new`, for the exclusively borrowed `out.0`.
+            let ok = unsafe {
+                CryptUnprotectMemory(
+                    out.0.as_mut_ptr().cast(),
+                    KEY_LEN as u32,
+                    CRYPTPROTECTMEMORY_SAME_PROCESS,
+                )
+            };
+            if ok == 0 {
+                return Err(CoreError::Decrypt);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for ProtectedKey32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProtectedKey32(<redacted>)")
+    }
+}
+
 pub fn fill_random(buf: &mut [u8]) -> Result<()> {
     getrandom::fill(buf).map_err(|_| CoreError::Rng)
 }
@@ -76,7 +143,7 @@ pub fn random_below(bound: u32) -> Result<u32> {
 
 /// XChaCha20-Poly1305 with a random nonce. Output layout: `nonce ‖ ciphertext ‖ tag`.
 pub fn seal(key: &Key32, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(&(*key.as_bytes()).into());
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
     let nonce_bytes: [u8; NONCE_LEN] = random_bytes()?;
     let nonce = XNonce::from(nonce_bytes);
     let ct = cipher
@@ -101,7 +168,7 @@ pub fn open(key: &Key32, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>
     }
     let (nonce_bytes, ct) = sealed.split_at(NONCE_LEN);
     let nonce_arr: [u8; NONCE_LEN] = nonce_bytes.try_into().expect("split at NONCE_LEN");
-    let cipher = XChaCha20Poly1305::new(&(*key.as_bytes()).into());
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
     cipher
         .decrypt(&XNonce::from(nonce_arr), Payload { msg: ct, aad })
         .map(Zeroizing::new)
@@ -351,6 +418,21 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn protected_key_opens_to_the_same_key_every_time() {
+        let key = Key32::random().unwrap();
+        let protected = ProtectedKey32::new(&key).unwrap();
+        #[cfg(windows)]
+        assert_ne!(&protected.0, key.as_bytes());
+        for _ in 0..2 {
+            let mut opened = Key32::from_bytes([0; KEY_LEN]);
+            protected.open_into(&mut opened).unwrap();
+            assert_eq!(opened, key);
+        }
+        #[cfg(windows)]
+        assert_ne!(&protected.0, key.as_bytes());
     }
 
     #[test]

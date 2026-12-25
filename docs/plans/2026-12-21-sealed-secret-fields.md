@@ -1,4 +1,4 @@
-Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24; review fixes in the "Changes (2026-12-24)" section; next: Task 8, then 9).
+Status: approved 2026-12-21, in progress (Sessions A and B up to Task 7 done, committed 88eeb2a and reviewed 2026-12-24, review fixes a67c5db; Task 8 done 2026-12-25, see "Changes (2026-12-25)"; next: Task 9, then a review of 8-9).
 
 # Plan: keep secret fields sealed in RAM while unlocked (KeePass-style), plus the remaining memory items
 
@@ -238,3 +238,21 @@ Notes for Task 8 (not a changed scope): reading sealed values goes through `Vaul
 tag, tag_of}` and `apply`. Survivor code and `Unlocked::load` use states outside `with_session` (`survivor.rs`
 ~:1224-1336, `:649`, `:1216`; `recovery.rs:1223`), so an accessor called without the batch guard must still work (a
 temporary unwrap), and the guard must close the keys on panic and early return too.
+
+## Changes (2026-12-25, Task 8)
+
+Done as designed, with these differences from the task text:
+
+- The keys are never unwrapped in place. `ProtectedKey32::open_into(&self, &mut Key32)` unwraps a copy into its final
+  place; `MemSealer` shares the open keys through an `Arc` (`KeysOpen` is the batch guard, a `Weak` finds it), so
+  nesting, early return and panic all close them, and an accessor without a guard does a temporary unwrap.
+- More files than listed, for the guard: `with_ctx_session` is in `lp-engine/src/lib.rs`; `VaultSnapshot::capture`
+  (`lp-core/src/snapshot.rs`) and `compute_review`/`verify_joined` (`survivor.rs`) read many values outside it.
+- `crypto::seal`/`open` pass the key by reference instead of through an unwiped stack copy.
+- Timing (`seal_timing`, which now holds the guard like `rebuild`): 170-178 ms plain, 920-946 ms sealed; before this
+  task 155-177 and 774-866. About 0.5 us more per sealed value. Without a guard: about 2.6 s.
+
+Known and left as is: every `with_session` call unwraps the keys, also one that reads no secret, and a long call (large
+import) keeps them open throughout. On Linux and Android the keys stay plain in RAM (Task 14's issue).
+
+Note for Task 9: `let mut vk = Key32::from_bytes([0; 32]); wrapped.open_into(&mut vk)?;` gives the VK for one call.

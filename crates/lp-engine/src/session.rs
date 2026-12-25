@@ -71,6 +71,7 @@ impl Unlocked {
         self.applied.clear();
         self.flagged.clear();
         self.undecryptable = 0;
+        let _keys = self.state.open_keys()?;
         let snapshot = replica.snapshot_since(&VersionVector::new())?;
         self.roster_len = snapshot.roster_len;
         for op in &snapshot.ops {
@@ -99,6 +100,7 @@ impl Unlocked {
             self.rebuild(replica)?;
             return Ok(true);
         }
+        let _keys = self.state.open_keys()?;
         for op in &snapshot.ops {
             self.apply(replica, &snapshot.view, op)?;
         }

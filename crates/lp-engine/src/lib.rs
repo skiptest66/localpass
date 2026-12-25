@@ -979,6 +979,8 @@ impl Engine {
         if s.seen_version != ctx.replica.version() {
             s.catch_up(&ctx.replica)?;
         }
+        // After the catch-up, which may have replaced the state.
+        let _keys = s.state.open_keys()?;
         f(s, ctx)
     }
 

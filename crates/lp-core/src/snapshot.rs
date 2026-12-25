@@ -583,6 +583,7 @@ impl VaultSnapshot {
         flagged: &BTreeSet<OpRef>,
         undecryptable: u64,
     ) -> Result<Self> {
+        let _keys = state.open_keys()?;
         let items = state
             .items
             .values()

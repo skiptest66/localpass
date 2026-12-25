@@ -1217,6 +1217,10 @@ fn verify_joined(
     if session.undecryptable != 0 {
         return Err(failed("the new vault's ops"));
     }
+    let _keys = session
+        .state
+        .open_keys()
+        .map_err(|_| failed("the sealing keys"))?;
     for (item, key, value) in fields {
         let wrong = || failed(&format!("field {key} of item {item}"));
         let i = session.state.items.get(item).ok_or_else(wrong)?;
@@ -1248,6 +1252,7 @@ fn compute_review(
     n: &VaultState,
     base: &Baseline,
 ) -> Result<(Vec<Candidate>, Vec<SurvivorChange>, SurvivorSkipped)> {
+    let _keys = (b.open_keys()?, n.open_keys()?);
     let mut out = Vec::new();
     let mut dto = Vec::new();
     let mut skipped = SurvivorSkipped {

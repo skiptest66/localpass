@@ -1,19 +1,22 @@
-# Progress (updated 2026-12-24)
+# Progress (updated 2026-12-25)
 Goal: keep secret fields sealed in RAM while unlocked (plus remaining memory items), on branch `0.4.1`; release only on request.
-Plan: docs/plans/2026-12-21-sealed-secret-fields.md (approved 2026-12-21; read both "Changes" sections first)
+Plan: docs/plans/2026-12-21-sealed-secret-fields.md (approved 2026-12-21; read its "Changes" sections first)
 Done:
 - Tasks 0-7 committed as 88eeb2a (local, not pushed; a5381b4 is not pushed either). Secret fields, notes, custom
   fields and their history are sealed in RAM; every reader goes through the `VaultState` accessors.
 - 2026-12-24: independent review of Tasks 6-7: no critical or high; 1 medium and 4 low findings fixed. The fixes are
-  committed separately from 88eeb2a, on top of it (not pushed). What was fixed and what was left as is: plan, "Changes (2026-12-24)".
-- Checks after the last code change: `scripts/verify` and `cargo test -p lp-broker` pass (re-run by the main session).
-  `app/`: `bun run build` and `bun test` (55) pass. Not run: browser e2e, Android, device checks.
-- Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): 155-177 ms plain,
-  774-866 ms sealed (agent run, 4 rounds alternated with 88eeb2a: no slowdown). Baseline for Task 8.
+  committed as a67c5db (not pushed). What was fixed and what was left as is: plan, "Changes (2026-12-24)".
+- 2026-12-25: Task 8 (Windows `ProtectedKey32` for the sealer keys, one unwrap per batch) done, checked by the main
+  session, committed on top of a67c5db (not pushed). Details and differences: plan, "Changes (2026-12-25)".
+- Checks after the last code change (Task 8): `scripts/verify`, `cargo test -p lp-broker` and
+  `cargo clippy -p lp-core --target aarch64-linux-android -- -D warnings` pass (run by the main session).
+  `app/`: `bun run build` and `bun test` (55) passed on 2026-12-24, not re-run (no change there). Not run: browser e2e, Android, device checks.
+- Timing (`cargo test -p lp-engine --release --lib -- --ignored seal_timing --nocapture`): 170-178 ms plain,
+  920-946 ms sealed after Task 8 (774-866 before it). Baseline for Task 9.
 In progress: nothing half-done.
-Next step: Task 8 (Windows `ProtectedKey32` for the sealer
-  keys): read the plan's Task 8 and its "Notes for Task 8", brief one Opus agent, check the diff, re-run verify and
-  seal_timing. Then Task 9 (wrap VK), a fresh review of 8-9, and Session C (Tasks 10-14).
+Next step: Task 9 (`Unlocked.vk` becomes a `ProtectedKey32`): read the
+  plan's Task 9, the `keys.rs` note in "Changes (2026-12-24)" and the note in "Changes (2026-12-25)", brief one Opus
+  agent, check the diff, re-run verify. Then a fresh review of 8-9, and Session C (Tasks 10-14).
 Waiting on: owner device checks for 0.4.1 (below).
 Do not commit `audit/localpass-phase9-windows/` or its zip (transfer copy from 2026-11-19).
 Verify: scripts/verify && cargo test -p lp-broker && (cd app && bun run build && bun test)

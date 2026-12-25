@@ -15,7 +15,7 @@ use crate::clock::OpTime;
 use crate::hlc::{Hlc, MAX_FUTURE_DRIFT_MS};
 use crate::ids::{DeviceId, FolderId, ItemId, OpRef};
 use crate::model::{DataOp, FieldValue, RecoveryRecord, RejoinRecord, keys};
-use crate::sealed::{MemSealer, Revealed, StoredValue, should_seal};
+use crate::sealed::{KeysOpen, MemSealer, Revealed, StoredValue, should_seal};
 
 /// Total order for LWW: the op time's order key (HLC in format 1, Lamport counter in format 2;
 /// never format 2's wall time), then author and seq as tie-breakers.
@@ -260,6 +260,17 @@ impl VaultState {
             #[cfg(any(test, feature = "test-utils"))]
             fail_next_seal: false,
         })
+    }
+
+    /// Opens the sealing keys once for a batch of reads or [`Self::apply`] calls. Everything
+    /// works without it too, at the cost of opening the keys for each secret value.
+    pub fn open_keys(&self) -> Result<KeysOpen> {
+        self.sealer.open_keys()
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn keys_are_open(&self) -> bool {
+        self.sealer.keys_are_open()
     }
 
     /// The current value of `key`, opened; `None` if never set or cleared.
