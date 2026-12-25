@@ -403,8 +403,9 @@ function ChangePasswordModal({ open, onClose, onOpenRecovery }: { open: boolean;
       <div className="space-y-4">
         <PasswordInput label="Current master password" value={oldPw} onChange={(e) => setOld(e.target.value)} autoFocus />
         <div className="space-y-2">
-          <PasswordInput label="New master password" value={next} onChange={(e) => setNext(e.target.value)} />
+          <PasswordInput label="New master password" value={next} onChange={(e) => setNext(e.target.value)} hint="At least 8 characters." />
           <StrengthMeter password={next} onScore={setScore} />
+          {next && score < 2 && <p className="text-xs text-slate-500">Choose a stronger master password to continue.</p>}
         </div>
         <PasswordInput label="Repeat new master password" value={confirm} onChange={(e) => setConfirm(e.target.value)} error={confirm && confirm !== next ? "Passwords don't match" : null} />
         <p className="text-xs text-slate-500">Changes the password that unlocks the vault on this device. The vault's keys stay the same, and other devices keep their own passwords.</p>
@@ -636,7 +637,7 @@ function BackupModal({ open, onClose }: { open: boolean; onClose: () => void }) 
           The backup is encrypted with the password you choose here. Restore it from Settings → Import on any device.
         </p>
         <PasswordInput label="Master password (this vault)" hint="Confirms that it is you before the vault leaves LocalPass." value={vaultPassword} onChange={(e) => setVaultPassword(e.target.value)} autoFocus />
-        <PasswordInput label="Backup password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        <PasswordInput label="Backup password" value={password} onChange={(e) => setPassword(e.target.value)} hint="At least 8 characters." />
         <PasswordInput label="Repeat backup password" value={confirm} onChange={(e) => setConfirm(e.target.value)} error={confirm && confirm !== password ? "Passwords don't match" : null} />
         <ErrorText>{error}</ErrorText>
       </div>
