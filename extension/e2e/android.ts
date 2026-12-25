@@ -125,7 +125,7 @@ if (import.meta.main) {
     // Fingerprint unlock, so the provider's prompts have a fingerprint to ask for.
     const quick = () => inApp(async () => ((await app!.invoke("app_info")) as any).quickUnlock.enabled === true);
     if (!(await quick())) {
-      const enabling = app.invoke("quick_unlock_enable").catch((e) => String(e));
+      const enabling = app.invoke("quick_unlock_enable", { password: MASTER_PASSWORD }).catch((e) => String(e));
       await waitFor("Turn on fingerprint unlock", 15000);
       await sleep(800);
       adb("emu", "finger", "touch", "1");
