@@ -1,19 +1,24 @@
 # Progress (updated 2026-12-25)
-Goal: finish and release 0.4.1 from branch `0.4.1` (draft PR #9).
+Goal: finish and release 0.4.1 from branch `0.4.1` (PR #9 merged; the release fix de29455 is not in `main` yet).
 Plan: docs/plans/2026-12-25-finish-and-release-0-4-1.md (approved 2026-12-25; read its "Changes" section too)
-Done: Tasks 0-4 (2026-12-25), committed, not pushed yet:
+Done: Tasks 0-4 (2026-12-25), merged with PR #9:
 - Task 1 (a6a7162) and Task 4: the Windows Hello dialog comes back in front after a wrong PIN, and an unanswered quick
   unlock dialog is closed when it no longer applies. Checked with the owner and on the real app, see "Results of Tasks 1-4".
 - Task 2 (9aa2fc8): the change-password and backup dialogs say what a new password needs.
 - Task 3 (ad27eb8): Android checked on the emulator, with the new `extension/e2e/android-unlock-policy.ts`.
-In progress: Task 5. Docs and the text of PR #9 are written.
-  Full check (`scripts/verify`, `cargo test -p lp-broker`, app build and tests): passed 2026-12-25 (lp-broker 150, app 57).
-Next steps (look at PR #9 and the Releases page first: this file is one step behind while Task 6 runs):
-1. Task 5: commit, push `0.4.1`, update the title and text of PR #9, wait for its four CI jobs to be green.
-2. Task 6: merge PR #9, delete the old v0.4.1 tag (1a715f8, never published), run `bun scripts/release.ts 0.4.1`, push the new
-   tag. The owner approved deleting the old tag in the session goal of 2026-12-25.
-3. Task 7: check the draft release. The owner presses **Publish**.
-Waiting on: nothing now; the owner's Publish at the end.
+Task 5 is done (full check passed: `scripts/verify`, lp-broker 150, app 57; CI green). PR #9 is merged (fe5f6de, CI on `main` green).
+In progress: Task 6. The old v0.4.1 tag (1a715f8) was deleted and a new one pushed (2c60631, still never published). Its Release run
+  51804931389 built the installer, APK and RPM, but the Arch job, which had never run before, failed: no `unzip` in the image. Behind it,
+  makepkg's debug option needed more than 11 GB of memory. Both are fixed in de29455 on `0.4.1`; the whole job then passed in the same
+  container image (podman in the Fedora WSL). No draft release exists yet.
+Next steps:
+1. Owner's OK needed: merge de29455 into `main` through a new PR, delete the v0.4.1 tag at 2c60631 and cut it again
+   (`bun scripts/release.ts 0.4.1`, `git push origin main v0.4.1`).
+2. Task 7: check the draft release. The owner presses **Publish**. `smoke-installer.ps1` refuses to run on the owner's PC while LocalPass
+   is installed there: do not work around it. Done instead on the files of run 51804931389: installer unpacked, all files there, the
+   release exe starts in a throwaway profile; the APK installs and starts on the emulator. Do the same for the final files.
+Local `main`: a stale Git record of a deleted Codex worktree holds it; switch with `git switch --ignore-other-worktrees main`.
+Waiting on: the owner's OK for step 1.
 Optional, owner to decide, not in the plan: the approval dialog closes when the invite expires under it (sealed plan, last section).
 Verify: scripts/verify && cargo test -p lp-broker && (cd app && bun run build && bun test)
 

@@ -115,7 +115,7 @@ jobs:
       contents: read
     steps:
       # git before checkout, or checkout downloads a tarball and the PKGBUILD has no repository to clone.
-      - run: pacman -Syu --noconfirm --needed git rust clang pkgconf webkit2gtk-4.1 gtk3 libappindicator-gtk3 librsvg
+      - run: pacman -Syu --noconfirm --needed git rust clang pkgconf webkit2gtk-4.1 gtk3 libappindicator-gtk3 librsvg unzip
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

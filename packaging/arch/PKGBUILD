@@ -11,7 +11,8 @@ license=(MIT)
 depends=(webkit2gtk-4.1 gtk3 libappindicator-gtk3 librsvg)
 makedepends=(cargo clang pkgconf git)
 # makepkg's -flto C objects (ring, SQLite) do not link into the Rust binary.
-options=(!lto)
+# Its debug option adds -C debuginfo=2, and the release profile's LTO then needs more than 11 GB of memory.
+options=(!lto !debug)
 source=("localpass::git+file://$(realpath "$startdir/../..")")
 sha256sums=('SKIP')
 
