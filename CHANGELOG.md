@@ -2,7 +2,7 @@
 
 All notable changes to LocalPass. Generated from commit messages (Conventional Commits) by git-cliff.
 
-## 0.4.1 - 2026-12-25
+## 0.4.1 - 2026-12-26
 
 ### Added
 - **linux:** Register the browser helper with Brave Origin
@@ -24,6 +24,8 @@ All notable changes to LocalPass. Generated from commit messages (Conventional C
 - **agents:** Record the Windows device checks for 0.4.1
 - Approve the plan to finish and release 0.4.1
 - Record the 0.4.1 device checks and close its plans
+- **agents:** Record the failed Arch release job and what is next
+- **agents:** Correct the state of PR #9
 
 
 ### Fixed
@@ -47,6 +49,7 @@ All notable changes to LocalPass. Generated from commit messages (Conventional C
 - **engine:** Keep sync off between the concurrent edits in snapshot tests
 - **engine:** Wait for running sync sessions when a device goes offline
 - **android:** Check the unlock policy on the emulator
+- **release:** Make the Arch package job run to the end
 
 
 ### Other
@@ -56,6 +59,9 @@ CachyOS / Arch support, Brave Origin and an Arch release package
 - Merge pull request #9 from skiptest66/0.4.1
 
 0.4.1: stricter unlock rules, secrets sealed in memory, pairing and Windows Hello fixes
+- Merge pull request #11 from skiptest66/0.4.1
+
+ci(release): make the Arch package job run to the end
 
 
 ### Security
